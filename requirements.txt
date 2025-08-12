@@ -1,0 +1,15 @@
+fastapi>=0.68.0
+uvicorn>=0.15.0
+python-multipart>=0.0.5
+pydantic>=1.8.2
+python-pptx>=0.6.21
+reportlab>=3.6.8
+Pillow>=8.4.0
+azure-ai-documentintelligence>=1.0.0
+comtypes>=1.1.14
+azure-ai-vision-imageanalysis
+python-dotenv
+azure-search-documents
+openai
+msal
+requests
