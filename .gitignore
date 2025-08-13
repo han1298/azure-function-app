@@ -34,6 +34,7 @@ wheels/
 # Local output directories
 di_outputs/
 **/images/
+local_data
 
 # Local development
 *.log
