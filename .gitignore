@@ -8,6 +8,7 @@ __pycache__/
 *.so
 .Python
 env/
+venv/
 build/
 develop-eggs/
 dist/
@@ -38,6 +39,8 @@ di_outputs/
 *.log
 .env.local
 .env.*.local
+local.settings.json
+host.json
 
 # Temporary files
 *.pptx

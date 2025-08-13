@@ -13,3 +13,6 @@ azure-search-documents
 openai
 msal
 requests
+azure-core
+azure-functions
+azure-storage-blob
