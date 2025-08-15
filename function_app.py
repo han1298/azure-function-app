@@ -8,6 +8,7 @@ from app.graph import get_graph_token, download_item_as_pdf_bytes
 from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
 from app.document_intelligence import analyze_pdf_bytes_and_upload
 from app.storage import delete_file
+from app.sharepoint_sync_logs import log_sync_operation
 
 # ---------------- Function ----------------
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
@@ -68,8 +69,22 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             deleted_ids.append(spid)
             blob_name = id_mapping.get(spid)
             if blob_name:
-                delete_file(blob_name)
-                id_mapping.pop(spid, None)
+                try:
+                    delete_file(blob_name)
+                    id_mapping.pop(spid, None)
+                    log_sync_operation(
+                        file_id=spid,
+                        success=True,
+                        status_code=200,
+                        log_message="File deleted successfully"
+                    )
+                except Exception as e:
+                    log_sync_operation(
+                        file_id=spid,
+                        success=False,
+                        status_code=500,
+                        log_message=f"Error deleting file: {str(e)}"
+                    )
             continue
 
         if not item.get("file") or not item.get("name"):
@@ -87,8 +102,23 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             print(f"Skipping tiny PDF for {name}")
             continue
 
-        analyze_pdf_bytes_and_upload(pdf_bytes, base_name, spid, id_mapping)
-        processed_names.append(name)
+        try:
+            analyze_pdf_bytes_and_upload(pdf_bytes, base_name, spid, id_mapping)
+            processed_names.append(name)
+            log_sync_operation(
+                file_id=spid,
+                success=True,
+                status_code=200,
+                log_message=f"Successfully processed file: {name}"
+            )
+        except Exception as e:
+            log_sync_operation(
+                file_id=spid,
+                success=False,
+                status_code=500,
+                log_message=f"Error processing file {name}: {str(e)}"
+            )
+            print(f"Error processing {name}: {e}")
 
     save_mapping(id_mapping)
     if delta_checkpoint:
