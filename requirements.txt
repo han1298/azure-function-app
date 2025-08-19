@@ -16,3 +16,14 @@ requests
 azure-core
 azure-functions
 azure-storage-blob
+azure-functions
+azure-search-documents
+azure-ai-documentintelligence
+azure-storage-blob
+openai
+python-dotenv
+requests
+tenacity
+azure-identity
+
+azure-search-documents>=11.5.0
