@@ -53,7 +53,7 @@ def log_sync_operation(
                 VALUES (%s, %s, %s, %s, %s)
             """, (
                 file_id,
-                datetime.utcnow(),
+                datetime.now(datetime.timezone.utc),
                 success,
                 status_code,
                 log_message
