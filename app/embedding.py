@@ -6,6 +6,7 @@ from openai import AzureOpenAI
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from app.config import Config
+from app.clients import azure_clients # Import AzureClients for Cosmos DB
 
 logger = logging.getLogger(__name__)
 
@@ -145,3 +146,49 @@ def generate_embeddings_for_restructured_document(restructured_doc: Dict[str, An
     # Assign back to original key for compatibility
     doc_with_embeddings["content_sections"] = doc_with_embeddings["content_sections_with_embeddings"]
     return doc_with_embeddings
+
+def save_embedded_document_to_cosmos_db(embedded_doc: Dict[str, Any], sp_id: str) -> bool:
+    """
+    Saves the entire embedded (restructured with embeddings) document to Cosmos DB.
+    The primary key for the Cosmos DB document will be the SharePoint ID (sp_id).
+    """
+    logger.info(f"Attempting to save embedded document to Cosmos DB for SharePoint ID: {sp_id}")
+
+    # Check for Cosmos DB configuration
+    if not (Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and
+            Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID):
+        logger.warning("Cosmos DB configuration is incomplete. Skipping Cosmos DB upload.")
+        return False
+
+    cosmos_db_client = azure_clients.cosmos_db_client
+    if not cosmos_db_client:
+        logger.error("Cosmos DB client not initialized. Cannot save embedded document.")
+        return False
+    
+    try:
+        database = cosmos_db_client.get_database_client(Config.COSMOS_DB_DATABASE_ID)
+        container = database.get_container_client(Config.COSMOS_DB_CONTAINER_ID)
+
+        # Prepare the document for Cosmos DB.
+        # Cosmos DB requires an 'id' field for the document itself. We'll use sp_id.
+        # Ensure all sub-objects/lists are JSON serializable.
+        doc_to_save = embedded_doc.copy()
+        doc_to_save['id'] = sp_id # Set the Cosmos DB document ID to the SharePoint ID
+        
+        # Ensure tables are stored as strings if they are not already
+        if 'content_sections' in doc_to_save:
+            for section in doc_to_save['content_sections']:
+                if 'tables' in section and section['tables'] is not None:
+                    # If tables are a list of lists (parsed from DI), stringify them for storage
+                    if isinstance(section['tables'], list):
+                        section['tables'] = json.dumps(section['tables'])
+                
+        # Upsert the document (insert or update if ID exists)
+        container.upsert_item(body=doc_to_save)
+        logger.info(f"✅ Successfully saved embedded document for SharePoint ID '{sp_id}' to Cosmos DB.")
+        return True
+
+    except Exception as e:
+        logger.error(f"Failed to save embedded document for SharePoint ID '{sp_id}' to Cosmos DB: {e}", exc_info=True)
+        return False
+
