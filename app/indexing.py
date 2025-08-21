@@ -66,6 +66,9 @@ def create_or_update_search_index() -> bool:
             # --- Only Tables and main Content field kept as requested ---
             # For 'tables': Storing as a string since direct complex object indexing can be tricky without flattening
             SearchableField(name="tables", type=SearchFieldDataType.String, searchable=True, filterable=False, retrievable=True), 
+            # --- ADDED sp_id field ---
+            SimpleField(name="sp_id", type=SearchFieldDataType.String, filterable=True),
+            # --- End ADDED sp_id field ---
             
             # Removed: hpl_skills, cultural_link, meaningful_connections, date, learning_objective, outcomes,
             # criteria, vocabulary, questions, challenge_prompt, challenge_answer, answers, summary, reflection_notes
@@ -138,7 +141,9 @@ def upload_embedded_document_to_search(documents_to_upload: List[Dict[str, Any]]
             'date', 'learning_objective', 'outcomes',
             'criteria', 'vocabulary',
             'questions', 'challenge', 'challenge_prompt', 'challenge_answer', 'answers',
-            'summary', 'reflection_notes', 'file_name' # 'file_name' was already removed from schema
+            'summary', 'reflection_notes', 'file_name',
+            # Removed 'sharepoint_item_id' from here as it's now removed earlier in restructuring.py
+            # 'sp_id' is now a field in the schema, so it should NOT be in this list
         ]
         for field in fields_to_remove:
             flattened_doc.pop(field, None) # Use .pop(field, None) to safely remove if present
@@ -167,124 +172,3 @@ def upload_embedded_document_to_search(documents_to_upload: List[Dict[str, Any]]
         first_doc_id = flattened_documents[0].get('id', 'N/A') if flattened_documents else 'N/A'
         logger.error(f"Failed to upload embedded documents to search index for document starting with ID '{first_doc_id}': {e}", exc_info=True)
         return False
-
-def validate_index_count() -> None:
-    """
-    Validates that the number of documents in the search index matches the
-    number of sections in the source restructured JSON documents in Cosmos DB.
-    Also reports the count of PDFs indexed, their names, and the counts
-    of extracted tables and text content sections on a per-PDF basis.
-    """
-    logger.info("Starting validation of indexed documents count...")
-
-    # Use the shared client instances
-    search_data_client = azure_clients.search_data_client
-    cosmos_db_client = azure_clients.cosmos_db_client # Get Cosmos DB client
-
-    if not search_data_client or not cosmos_db_client: # Check both clients
-        logger.error("Validation aborted: Azure Search or Cosmos DB clients are not initialized. Ensure all related configurations are set.")
-        return
-
-    search_count = search_data_client.get_document_count()
-    logger.info(f"Total documents found in search index '{Config.SEARCH_INDEX_NAME}': {search_count}")
-
-    source_content_sections_total = 0
-    total_tables_extracted_overall = 0
-    total_text_sections_extracted_overall = 0 
-
-    indexed_pdf_details: Dict[str, Dict[str, Any]] = {} # Stores details for each PDF
-
-    try:
-        # Get database and container from Cosmos DB client
-        database = cosmos_db_client.get_database_client(Config.COSMOS_DB_DATABASE_ID)
-        container = database.get_container_client(Config.COSMOS_DB_CONTAINER_ID)
-
-        # Query Cosmos DB for restructured documents
-        # Assuming each document in Cosmos DB container is a restructured document
-        # with a 'content_sections' array and a 'document_id'
-        # Query to fetch documents that have a 'content_sections' array
-        query = "SELECT * FROM c WHERE ARRAY_CONTAINS(c.content_sections, {}, true)" # true for partial match
-
-        for item in container.query_items(query=query, enable_cross_partition_query=True):
-            restructured_data = item
-            
-            if restructured_data and "content_sections" in restructured_data:
-                pdf_base_name = restructured_data.get("document_id")
-                if not pdf_base_name:
-                    logger.warning(f"Skipping restructured document (ID: {restructured_data.get('id', 'Unknown')}) from Cosmos DB due to missing 'document_id'.")
-                    continue
-
-                pdf_file_name = pdf_base_name + ".pdf"
-                
-                # Initialize entry for this PDF if it doesn't exist
-                if pdf_file_name not in indexed_pdf_details:
-                    indexed_pdf_details[pdf_file_name] = {
-                        "total_slides_extracted": 0,
-                        "tables_found": 0,
-                        "text_sections_found": 0
-                    }
-
-                num_sections_in_file = len(restructured_data["content_sections"])
-                source_content_sections_total += num_sections_in_file
-                indexed_pdf_details[pdf_file_name]["total_slides_extracted"] += num_sections_in_file
-                
-                # Count tables and text sections within this file
-                for section in restructured_data["content_sections"]:
-                    # Each section is considered a text section if it has content
-                    if section.get("content") and section["content"].strip():
-                        indexed_pdf_details[pdf_file_name]["text_sections_found"] += 1
-                        total_text_sections_extracted_overall += 1
-
-                    # Check if tables were extracted for this section
-                    # Note: In Cosmos DB, 'tables' would be a JSON string from restructuring,
-                    # so we need to parse it back to check its length for counting.
-                    if section.get("tables"):
-                        try:
-                            parsed_tables = json.loads(section["tables"])
-                            if isinstance(parsed_tables, list) and len(parsed_tables) > 0:
-                                indexed_pdf_details[pdf_file_name]["tables_found"] += 1
-                                total_tables_extracted_overall += 1
-                        except json.JSONDecodeError:
-                            logger.warning(f"Could not decode 'tables' field for section {section.get('id', 'Unknown')}. Skipping table count.")
-                        except Exception as inner_e:
-                            logger.warning(f"Unexpected error checking 'tables' for section {section.get('id', 'Unknown')}: {inner_e}")
-                
-        logger.info("Successfully queried Cosmos DB for restructured documents.")
-
-    except exceptions.CosmosResourceNotFoundError as e:
-        logger.error(f"Cosmos DB resource not found: {e}. Check database ID and container ID in config.", exc_info=True)
-        return
-    except exceptions.CosmosHttpResponseError as e:
-        logger.error(f"Cosmos DB HTTP error during query: {e}. Status code: {e.status_code}", exc_info=True)
-        return
-    except Exception as e:
-        logger.error(f"Error during Cosmos DB query for validation: {e}", exc_info=True)
-        return
-    
-    # --- Ingestion Validation Summary ---
-    logger.info(f"\n--- Ingestion Validation Summary ({time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}) ---")
-    
-    if indexed_pdf_details:
-        logger.info(f"\nDetailed Statistics Per PDF:")
-        for pdf_name, details in sorted(indexed_pdf_details.items()):
-            logger.info(f"  PDF: {pdf_name}")
-            logger.info(f"    - Total Slides Extracted: {details['total_slides_extracted']}")
-            logger.info(f"    - Tables Found: {details['tables_found']}")
-            logger.info(f"    - Text Sections Found: {details['text_sections_found']}")
-    else:
-        logger.info("No restructured documents found in Cosmos DB to provide detailed PDF statistics.")
-
-    logger.info(f"\nOverall Ingestion Statistics:")
-    logger.info(f"Total documents found in search index '{Config.SEARCH_INDEX_NAME}': {search_count}")
-    logger.info(f"Total content sections (slides) extracted from source files: {source_content_sections_total}")
-    logger.info(f"Total sections with extracted tables (overall): {total_tables_extracted_overall}")
-    logger.info(f"Total sections with extracted text content (overall): {total_text_sections_extracted_overall}")
-    logger.info(f"Total unique PDFs processed (overall): {len(indexed_pdf_details)}")
-    
-
-    if search_count == source_content_sections_total:
-      logger.info("✅ Validation successful: Indexed documents count matches total content sections extracted.")
-    else:
-      logger.warning(f"❌ Validation failed: Mismatch found. Indexed documents ({search_count}) vs. Total content sections extracted ({source_content_sections_total}).")
-      logger.warning("This might indicate skipped sections during upload. Check previous logs for errors.")
-    logger.info(f"--- End Ingestion Validation Summary ---")

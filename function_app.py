@@ -7,8 +7,11 @@ import azure.functions as func
 import logging
 import time
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from datetime import datetime, timezone 
 
 # --- START: Robust Local Settings Loading ---
+# This block attempts to load environment variables from local.settings.json
+# if running locally and not already loaded.
 settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
 if os.path.exists(settings_path):
     with open(settings_path, 'r') as f:
@@ -24,138 +27,240 @@ if os.path.exists(settings_path):
             logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
 # --- END: Robust Local Settings Loading ---
 
-# Add the 'app' directory to sys.path
+# Add the 'app' directory to sys.path to enable importing custom modules
 current_dir = os.path.dirname(os.path.abspath(__file__))
 app_dir = os.path.join(current_dir, 'app')
 if app_dir not in sys.path:
     sys.path.insert(0, app_dir)
 
-# Import Config + app modules
+# Import Config and all necessary app components from the 'app' package
 from app.config import Config
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
-from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
 from app.document_intelligence import analyze_pdf_bytes_and_upload
-from app.indexing import create_or_update_search_index, validate_index_count
-from app.storage import initialize_local_storage_dirs
+from app.indexing import create_or_update_search_index
+from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
+from app.storage import initialize_local_storage_dirs, delete_file
+from app.clients import azure_clients  # Ensure this import is present for shared clients
 
-# Import the AI Search validator
-from validation import validate_indexing
+# Import validate_indexing from app.validation for comprehensive validation reporting
+from app.validation import validate_indexing
 
-# Logger setup
+
+# Configure logging for the function app
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+# Initialize the Azure Functions App with HTTP auth level
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 @app.route(route="delta_sync", auth_level=func.AuthLevel.FUNCTION, methods=["GET", "POST"])
 def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
+    """
+    Azure Function HTTP Trigger for performing a delta synchronization of SharePoint documents.
+    It fetches changes from SharePoint, processes documents, optionally saves them to Cosmos DB,
+    indexes them into Azure AI Search, and provides a detailed summary report.
+    """
     logger.info("Delta sync function triggered.")
 
     try:
+        # Step 0: Validate essential configurations at startup
         Config.validate_all()
     except EnvironmentError as e:
         logger.error(f"Configuration validation failed: {e}", exc_info=True)
         return func.HttpResponse(f"Configuration Error: {e}", status_code=500)
 
+    # Step 1: Initialize local storage directories (for LOCAL_MODE)
     initialize_local_storage_dirs()
 
-    if not create_or_update_search_index():
-        logger.error("Failed to create or update search index 'aldar-index'.")
+    # Step 2: Ensure Azure AI Search index exists and is up-to-date
+    # This function in app.indexing.py is designed to delete and recreate the index if it exists.
+    if not create_or_update_search_index(): 
+        logger.error("Failed to create or update search index. Aborting sync.")
         return func.HttpResponse("Failed to create or update search index.", status_code=500)
 
+    # Step 3: Obtain Microsoft Graph API token for SharePoint access
     graph_token = get_graph_token()
     if not graph_token:
         logger.error("Unable to obtain Graph token. Check Azure AD application registration and secrets.")
         return func.HttpResponse("Unable to obtain Graph token", status_code=500)
 
+    # Step 4: Retrieve SharePoint Site ID
     site_id = get_sharepoint_site_id(graph_token)
     if not site_id:
-        logger.error("Failed to retrieve SharePoint Site ID.")
+        logger.error("Failed to retrieve SharePoint Site ID. Aborting sync.")
         return func.HttpResponse("Failed to retrieve SharePoint Site ID.", status_code=500)
 
+    # Step 5: Load existing ID mapping (SharePoint ID to processed file name)
     id_mapping = load_mapping() or {}
-    changed_items = []
-    deleted_sp_ids = []
+    
+    # Lists to store items fetched from Graph API's delta feed
+    fetched_changed_items = []
+    fetched_deleted_items = []
 
+    # Construct the base delta URL for SharePoint folder
     delta_url_base = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drive/root:/{Config.FOLDER_PATH}:/delta"
-    # --- TEMPORARY CHANGE FOR FULL RE-CRAWL TESTING ---
-    # This line ensures delta_url always starts from the beginning, ignoring saved delta tokens.
-    delta_url = delta_url_base
-    # To revert to normal delta sync behavior, change this back to:
-    # delta_url = load_delta_link() or delta_url_base
-    # --- END TEMPORARY CHANGE ---
+    
+    # Load the last saved delta link to continue from where we left off, or start fresh
+    delta_url = load_delta_link() 
+    if not delta_url:
+        # If no saved delta link, start a full delta sync from the base URL
+        delta_url = delta_url_base
+        logger.info("No previous delta link found. Starting a full delta sync.")
+    else:
+        logger.info(f"Continuing delta sync from saved delta link: {delta_url}")
 
-    logger.info(f"Starting delta sync from: {delta_url}")
+    # Initialize delta_checkpoint to None; it will store the latest deltaLink from Graph API
+    delta_checkpoint = None 
 
+    # Step 6: Fetch all delta changes by iterating through nextLink if present
+    # This loop continues until all pages of delta changes are retrieved
     while delta_url:
         try:
-            items_page, next_link, delta_checkpoint = get_delta_changes_for_folder(delta_url, graph_token)
-            changed_items.extend(items_page)
-            delta_url = next_link
-            if delta_url:
-                logger.info(f"Fetched {len(items_page)} items. Fetching next page.")
-            else:
-                logger.info(f"Completed fetching all delta changes. Total unique items found: {len(changed_items)}")
-                if delta_checkpoint:
-                    save_delta_link(delta_checkpoint)
-                    logger.info(f"Saved delta checkpoint: {delta_checkpoint}")
-                break
+            # Call helper function to fetch a page of delta changes
+            current_page_changes, current_page_deletions, next_link_for_page, delta_link_for_checkpoint = get_delta_changes_for_folder(delta_url, graph_token)
+            
+            # Extend the overall lists with changes and deletions from the current page
+            fetched_changed_items.extend(current_page_changes)
+            fetched_deleted_items.extend(current_page_deletions) 
+
+            # Update delta_url for the next iteration (pagination)
+            delta_url = next_link_for_page 
+            
+            # Always store the latest deltaLink provided by Graph API as the checkpoint
+            if delta_link_for_checkpoint:
+                delta_checkpoint = delta_link_for_checkpoint 
+
+            if delta_url: # If nextLink is present, there are more pages to fetch
+                logger.info(f"Fetched {len(current_page_changes)} changes and {len(current_page_deletions)} deletions. Fetching next page from {delta_url}.")
+            else: # No more nextLink, meaning all delta changes have been retrieved
+                logger.info(f"Completed fetching all delta changes. Total unique items found: {len(fetched_changed_items)} changes, {len(fetched_deleted_items)} deletions.")
+                break # Exit the loop
         except requests.exceptions.RequestException as e:
             logger.error(f"Failed to fetch delta changes after retries: {e}", exc_info=True)
             return func.HttpResponse(f"Error during delta sync API call: {e}", status_code=500)
 
-    total_items_retrieved = len(changed_items)
+    # Step 7: Save the new delta link for the next run
+    if delta_checkpoint: # Only save if a delta link was provided by Graph API
+        save_delta_link(delta_checkpoint)
+        logger.info(f"Saved new delta link: {delta_checkpoint}")
+    else:
+        logger.warning("No new delta link was provided by Graph API for the next sync. Next sync will perform a full delta from base.")
+
+    # Initialize counters for the summary report
+    total_items_retrieved = len(fetched_changed_items) + len(fetched_deleted_items)
     processed_successfully_count = 0
     skipped_by_filter_count = 0
     failed_download_count = 0
     failed_processing_step_count = 0
-    
+
     skipped_by_filter_names = []
     failed_download_names = []
     failed_processing_step_names = []
+    deleted_sp_ids_summary = [] # To list IDs of deleted items in the final report
 
-    logger.info(f"Processing {total_items_retrieved} items retrieved from SharePoint delta feed.")
-    
-    for item in changed_items:
+    # Step 8: Process deleted items first
+    logger.info(f"Processing {len(fetched_deleted_items)} detected deletions.")
+    for item in fetched_deleted_items: 
+        sp_id_to_delete = item.get('id')
+        name_of_deleted_item = item.get('name', 'Unknown Deleted File') 
+
+        if not sp_id_to_delete:
+            logger.warning(f"Skipping deleted item with missing ID: {item}")
+            continue
+
+        # Check if the deleted item was previously indexed based on id_mapping
+        if sp_id_to_delete in id_mapping:
+            logger.info(f"Removing SharePoint ID '{sp_id_to_delete}' from id_mapping and attempting to delete associated file: '{name_of_deleted_item}'.")
+            
+            # Retrieve the item data which contains the 'name' (original_file_name) for storage deletion
+            item_data_from_mapping = id_mapping.pop(sp_id_to_delete, None)
+            if item_data_from_mapping and "name" in item_data_from_mapping:
+                file_name_for_storage_deletion = item_data_from_mapping["name"]
+                try:
+                    # 'delete_file' expects the file name as stored in storage
+                    delete_file(file_name_for_storage_deletion) 
+                    logger.info(f"Successfully deleted stored file for '{file_name_for_storage_deletion}'.")
+                except Exception as e:
+                    logger.error(f"Error deleting stored file '{file_name_for_storage_deletion}': {e}", exc_info=True)
+            else:
+                logger.warning(f"File name not found in id_mapping for deleted item '{sp_id_to_delete}'. Cannot delete physical file from storage.")
+
+            save_mapping(id_mapping) # Save mapping after each deletion to persist state
+            deleted_sp_ids_summary.append(sp_id_to_delete) # Add to summary list for reporting
+        else:
+            logger.info(f"Deleted item '{name_of_deleted_item}' (ID: {sp_id_to_delete}) not found in ID mapping. Skipping physical deletion (already gone or not indexed previously).")
+
+    # Step 9: Process new or modified items
+    logger.info(f"Processing {len(fetched_changed_items)} new/updated items retrieved from SharePoint delta feed.")
+
+    for item in fetched_changed_items: 
         sp_id = item.get("id")
-        name = item.get("name", "Unknown File") 
+        name = item.get("name", "Unknown File")
+        last_modified_datetime_str = item.get('lastModifiedDateTime')
+
+        # Basic validation for essential item metadata
+        if not name or not sp_id or not last_modified_datetime_str:
+            logger.warning(f"Skipping item due to missing metadata: {item}. Missing name, id, or lastModifiedDateTime.")
+            skipped_by_filter_count += 1
+            skipped_by_filter_names.append(item.get('name', 'Unknown (Missing Metadata)'))
+            continue
+
+        # Filter out non-PPTX files or non-file items
+        if item.get("file") is None or not name.lower().endswith(".pptx"): 
+            logger.debug(f"Skipping non-PPTX file or non-file item: {name}")
+            skipped_by_filter_count += 1
+            skipped_by_filter_names.append(name)
+            continue
         
-        if not sp_id:
-            logger.debug(f"Skipping item with missing ID: {item}")
-            skipped_by_filter_count += 1
-            skipped_by_filter_names.append(name)
-            continue
+        # --- File Modification Check (currently commented out to force re-processing) ---
+        # Uncomment this block if you only want to process files that have truly been modified
+        # since their last successful indexing.
+        # try:
+        #     current_item_last_modified = datetime.fromisoformat(last_modified_datetime_str.replace('Z', '+00:00'))
+        # except ValueError:
+        #     logger.warning(f"Could not parse lastModifiedDateTime for '{name}'. Treating as new/modified.")
+        #     current_item_last_modified = datetime.min.replace(tzinfo=timezone.utc)
 
-        if "deleted" in item or item.get("@removed"):
-            logger.info(f"Detected deleted item with SharePoint ID: {sp_id} (Name: {name})")
-            deleted_sp_ids.append(sp_id)
-            if sp_id in id_mapping:
-                logger.info(f"Removing SharePoint ID '{sp_id}' from id_mapping as it was deleted.")
-                id_mapping.pop(sp_id, None)
-                save_mapping(id_mapping)
-            continue
-
-        if not item.get("file") or not name.lower().endswith(".pptx"):
-            logger.debug(f"Skipping non-PPTX file: {name}")
-            skipped_by_filter_count += 1
-            skipped_by_filter_names.append(name)
-            continue
-
-        logger.info(f"Processing new/updated file: {name} (SharePoint ID: {sp_id})")
-        base_name = os.path.splitext(name)[0]
+        # existing_item_data = id_mapping.get(sp_id)
+        # if existing_item_data:
+        #     try:
+        #         indexed_last_modified = datetime.fromisoformat(existing_item_data['last_modified'].replace('Z', '+00:00'))
+        #         if indexed_last_modified >= current_item_last_modified:
+        #             logger.info(f"File '{name}' (ID: {sp_id}) has not been modified since last index. Skipping.")
+        #             processed_successfully_count += 1 
+        #             continue
+        #     except ValueError:
+        #         logger.warning(f"Could not parse indexed last_modified for '{name}'. Forcing re-processing.")
+        # --- End File Modification Check ---
+        
+        logger.info(f"Processing PPTX file: {name} (SharePoint ID: {sp_id})")
+        base_name = os.path.splitext(name)[0] # Extract base name without extension
 
         try:
-            # analyze_pdf_bytes_and_upload now returns the sanitized document_id, but it's not strictly needed here
-            # because validation.py will now use the sharepoint_item_id directly.
-            # We still call it as it performs the indexing.
+            # Download the SharePoint item as PDF bytes
             pdf_bytes = download_item_as_pdf_bytes(site_id, sp_id, graph_token)
-            processing_successful_flag = analyze_pdf_bytes_and_upload(pdf_bytes, base_name, sp_id, id_mapping)
 
-            if processing_successful_flag: # This function now returns the sanitized document_id or None
+            # Handle download failures or tiny (likely empty/corrupt) PDFs
+            if not pdf_bytes: 
+                failed_download_count += 1
+                failed_download_names.append(name)
+                logger.error(f"Download failed for '{name}', cannot proceed with processing. Skipping.")
+                continue
+
+            if len(pdf_bytes) < 1000: # Assuming less than 1KB PDF is too small to be meaningful
+                logger.info(f"Skipping tiny PDF for file: {name} (size: {len(pdf_bytes)} bytes).")
+                skipped_by_filter_count += 1
+                skipped_by_filter_names.append(name)
+                continue
+
+            # Call the main processing function which handles Document Intelligence, embeddings,
+            # optional Cosmos DB save, and Azure AI Search upload.
+            processing_successful_flag = analyze_pdf_bytes_and_upload(pdf_bytes, base_name, sp_id, id_mapping)
+            if processing_successful_flag:
                 processed_successfully_count += 1
                 logger.info(f"Successfully processed and indexed: {name} (SharePoint ID: {sp_id})")
             else:
-                logger.error(f"Failed to fully process and upload '{name}' (SharePoint ID: {sp_id}). This file was skipped from processing due to an internal error.")
+                logger.error(f"Failed to fully process and upload '{name}' (SharePoint ID: {sp_id}). Skipping.")
                 failed_processing_step_count += 1
                 failed_processing_step_names.append(name)
         except requests.exceptions.RequestException as e:
@@ -164,26 +269,29 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             failed_download_names.append(name)
         except Exception as e:
             logger.error(f"Unhandled error during processing of '{name}' (SharePoint ID: {sp_id}): {e}", exc_info=True)
-            failed_processing_step_count += 1 
+            failed_processing_step_count += 1
             failed_processing_step_names.append(name)
 
-    save_mapping(id_mapping)
+    # Step 10: Save the final ID mapping after all processing is done
+    save_mapping(id_mapping) 
 
-    # --- Run AI Search validation after indexing ---
-    validation_results = {} # Initialize as dict
+    # Step 11: Run comprehensive validation against Azure AI Search and (optionally) Cosmos DB
+    validation_results = {} 
     try:
-        # CRUCIAL CHANGE: Pass id_mapping directly to validate_indexing
         validation_results = validate_indexing(
-            id_mapping, # Pass the full id_mapping
+            id_mapping, 
             search_service=Config.SEARCH_ENDPOINT,
             index_name=Config.SEARCH_INDEX_NAME,
             api_key=Config.SEARCH_KEY
         )
     except Exception as e:
-        logger.error(f"Validation step failed: {e}", exc_info=True)
+        logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
+        # Add a generic error message to the validation results if the validation itself failed
+        validation_results["errors"].append(f"Validation process encountered an error: {e}")
 
+    # Step 12: Prepare and return the comprehensive summary report
     summary = {
-        "report_date_utc": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
         "total_items_retrieved_from_sharepoint": total_items_retrieved,
         "processed_successfully_count": processed_successfully_count,
         "skipped_summary": {
@@ -195,19 +303,17 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             "failed_processing_step_count": failed_processing_step_count,
             "failed_processing_step_names": failed_processing_step_names
         },
-        "deleted_ids": deleted_sp_ids,
-        "final_id_mapping_size": len(id_mapping),
-        "validation_results": validation_results
+        "deleted_ids": deleted_sp_ids_summary, 
+        "final_id_mapping_size": len(id_mapping), # Number of documents currently tracked in the mapping
+        "validation_results": validation_results # Include the detailed validation results
     }
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
 
-    # Cosmos DB validation (existing logic)
-    if Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and \
-       Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID:
-        logger.info("Cosmos DB config detected, running index validation against Cosmos DB.")
-        validate_index_count()
-    else:
-        logger.warning("Cosmos DB config missing or incomplete, skipping validation against Cosmos DB.")
+    # Final check and logging for Cosmos DB status (the actual saving happens earlier)
+    if not (Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and 
+            Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID):
+        logger.warning("Cosmos DB config missing or incomplete, documents were not saved to Cosmos DB.")
 
     return func.HttpResponse(json.dumps(summary), mimetype="application/json", status_code=200)
+

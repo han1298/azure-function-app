@@ -1,56 +1,53 @@
 import json
+import logging
 import time
-# Import Config class instead of individual attributes
-from app.config import Config
-from app.storage import download_text, upload_text # Assuming storage.py is also updated to use Config
+from typing import Dict, Any, Optional
+from app.storage import download_text, upload_text 
+from app.config import Config 
 
-def load_mapping():
-  """
-  Loads the ID mapping from blob storage.
-  Returns an empty dictionary if the mapping file does not exist or is invalid.
-  """
-  txt = download_text(Config.ID_MAPPING_BLOB) # Access ID_MAPPING_BLOB via Config
-  if not txt:
-    return {}
-  try:
-    return json.loads(txt)
-  except Exception:
-    # Log the error if JSON parsing fails, but return empty dict to proceed
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.warning(f"Could not parse ID mapping JSON. Returning empty mapping. Raw content: {txt[:100]}...")
-    return {}
+logger = logging.getLogger(__name__)
 
-def save_mapping(mapping):
-  """
-  Saves the ID mapping to blob storage.
-  """
-  upload_text(Config.ID_MAPPING_BLOB, json.dumps(mapping, indent=2)) # Access ID_MAPPING_BLOB via Config
+def load_mapping() -> Optional[Dict[str, Any]]:
+    """Loads the ID mapping from storage."""
+    try:
+        txt = download_text(Config.ID_MAPPING_BLOB) 
+        if txt:
+            return json.loads(txt)
+        return {} # Return empty dict for consistency if no mapping file
+    except Exception as e:
+        logger.warning(f"Failed to load ID mapping: {e}. Starting fresh.", exc_info=True)
+        return {} # Return empty dict on error
 
-def load_delta_link():
-  """
-  Loads the delta link (checkpoint for SharePoint sync) from blob storage.
-  Returns None if the delta token file does not exist or is invalid.
-  """
-  txt = download_text(Config.DELTA_TOKEN_BLOB) # Access DELTA_TOKEN_BLOB via Config
-  if not txt:
-    return None
-  try:
-    j = json.loads(txt)
-    return j.get("deltaLink")
-  except Exception:
-    # Handle cases where it might be plain text or invalid JSON
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.warning(f"Could not parse delta token JSON. Returning raw text or None. Raw content: {txt[:100]}...")
-    return txt.strip() if txt else None
+def save_mapping(mapping: Dict[str, Any]):
+    """Saves the ID mapping to storage."""
+    try:
+        upload_text(Config.ID_MAPPING_BLOB, json.dumps(mapping, indent=2))
+    except Exception as e:
+        logger.error(f"Failed to save ID mapping: {e}", exc_info=True)
 
-def save_delta_link(link):
-  """
-  Saves the delta link (checkpoint for SharePoint sync) to blob storage.
-  Includes folder path and timestamp for context.
-  """
-  # Access FOLDER_PATH and DELTA_TOKEN_BLOB via Config
-  payload = {"folder": Config.FOLDER_PATH, "timestamp": int(time.time()), "deltaLink": link}
-  upload_text(Config.DELTA_TOKEN_BLOB, json.dumps(payload))
+def load_delta_link() -> Optional[str]:
+    """Loads the delta link from storage."""
+    try:
+        txt = download_text(Config.DELTA_TOKEN_BLOB) 
+        if txt:
+            try:
+                j = json.loads(txt)
+                return j.get("deltaLink")
+            except json.JSONDecodeError:
+                # Handle cases where it might be plain text or invalid JSON from older versions
+                logger.warning(f"Could not parse delta token JSON. Returning raw text or None. Raw content: {txt[:100]}...")
+                return txt.strip()
+        return None
+    except Exception as e:
+        logger.warning(f"Failed to load delta link: {e}. Starting fresh.", exc_info=True)
+        return None
+
+def save_delta_link(delta_link: str):
+    """Saves the delta link to storage. Includes folder path and timestamp for context."""
+    try:
+        # FOLDER_PATH now comes from Config
+        payload = {"folder": Config.FOLDER_PATH, "timestamp": int(time.time()), "deltaLink": delta_link}
+        upload_text(Config.DELTA_TOKEN_BLOB, json.dumps(payload)) 
+    except Exception as e:
+        logger.error(f"Failed to save delta link: {e}", exc_info=True)
 

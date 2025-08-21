@@ -2,7 +2,7 @@ import os
 import requests
 import json
 import logging
-from typing import Optional, Any, List, Dict # <--- ADDED List and Dict here
+from typing import Optional, Any, List, Dict 
 from msal import ConfidentialClientApplication
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
@@ -71,52 +71,51 @@ def get_sharepoint_site_id(graph_token: str) -> Optional[str]:
         logger.error(f"An unexpected error occurred while getting site ID: {e}", exc_info=True)
     return None
 
-def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
+def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str], Optional[str]]:
     """
-    Fetches delta changes for a specific SharePoint folder.
+    Fetches a single page of delta changes for a specific SharePoint folder.
 
     Args:
-        delta_url (str): The delta URL to fetch changes from.
+        delta_url (str): The delta URL to fetch changes from (can be initial or @odata.nextLink).
         graph_token (str): The access token for Microsoft Graph API.
 
     Returns:
-        tuple: (list of changed items, list of deleted items, new delta link for next sync)
+        tuple: (list of changed items on this page, list of deleted items on this page,
+                @odata.nextLink for next page, @odata.deltaLink for next full sync)
+        Returns empty lists and None for links on error.
     """
     headers = {"Authorization": f"Bearer {graph_token}"}
-    all_changes = []
-    deleted_items = []
-    next_delta_link = None
-    
-    current_url = delta_url
-    
-    while current_url:
-        try:
-            logger.info(f"Fetching changes from {current_url}...")
-            response = requests.get(current_url, headers=headers, timeout=Config.HTTP_TIMEOUT)
-            response.raise_for_status()
-            data = response.json()
-            
-            # Separate changes and deletions
-            for item in data.get('value', []):
-                # An item is considered deleted if it has a 'deleted' property or '@removed' facet
-                if item.get('deleted') is not None or '@removed' in item:
-                    deleted_items.append(item)
-                else:
-                    all_changes.append(item)
+    page_changes = []
+    page_deletions = []
+    next_link = None
+    delta_link = None # This will be the delta_checkpoint
 
-            current_url = data.get('@odata.nextLink')
-            next_delta_link = data.get('@odata.deltaLink')
-            
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Error fetching delta changes: {e}", exc_info=True)
-            return [], [], None # Return empty lists and None on error to prevent partial state
+    try:
+        logger.info(f"Fetching changes from {delta_url}...")
+        response = requests.get(delta_url, headers=headers, timeout=Config.HTTP_TIMEOUT)
+        response.raise_for_status()
+        data = response.json()
+        
+        for item in data.get('value', []):
+            if item.get('deleted') is not None or '@removed' in item:
+                page_deletions.append(item)
+            else:
+                page_changes.append(item)
 
-    if next_delta_link:
-        logger.info(f"Completed fetching all pages. New delta link: {next_delta_link}")
-    else:
-        logger.warning("No new delta link was returned. Next sync will be from the beginning.")
+        next_link = data.get('@odata.nextLink') # For pagination within the current delta session
+        delta_link = data.get('@odata.deltaLink') # The final delta link to save for the *next* sync
 
-    return all_changes, deleted_items, next_delta_link
+        logger.info(f"Fetched {len(page_changes)} changes and {len(page_deletions)} deletions from current page.")
+        if next_link:
+            logger.info(f"Next page link available: {next_link}")
+        if delta_link:
+            logger.info(f"Delta link (checkpoint) for this fetch: {delta_link}")
+
+        return page_changes, page_deletions, next_link, delta_link
+
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Error fetching delta changes from '{delta_url}': {e}", exc_info=True)
+        return [], [], None, None # Return empty lists and None on error
 
 @retry(
     stop=stop_after_attempt(3),
@@ -133,7 +132,7 @@ def download_item_as_pdf_bytes(site_id: str, item_id: str, graph_token: str) -> 
         graph_token (str): The access token for Microsoft Graph API.
 
     Returns:
-        bytes: The content of the file as PDF bytes.
+        bytes: The content of the file as PDF bytes, or None if download fails.
 
     Raises:
         requests.exceptions.RequestException: If the download fails after retries.
@@ -141,13 +140,11 @@ def download_item_as_pdf_bytes(site_id: str, item_id: str, graph_token: str) -> 
     url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drive/items/{item_id}/content?format=pdf"
     headers = {"Authorization": f"Bearer {graph_token}"}
     try:
-        # Use HTTP_TIMEOUT from Config, default to 300 seconds for large files
         timeout = getattr(Config, 'HTTP_TIMEOUT', 300)
         logger.debug(f"Downloading PDF from {url} with timeout {timeout}s")
         resp = requests.get(url, headers=headers, stream=True, timeout=timeout)
         resp.raise_for_status()
         
-        # Read content in chunks to handle large files efficiently
         content = b""
         for chunk in resp.iter_content(chunk_size=8192):
             content += chunk
@@ -155,4 +152,4 @@ def download_item_as_pdf_bytes(site_id: str, item_id: str, graph_token: str) -> 
         return content
     except requests.exceptions.RequestException as e:
         logger.error(f"An error occurred while downloading file {item_id}: {e}", exc_info=True)
-        raise # Re-raise to trigger tenacity retry
+        return None 

@@ -6,7 +6,7 @@ from azure.search.documents import SearchClient
 from azure.search.documents.indexes import SearchIndexClient
 from azure.cosmos import CosmosClient
 from azure.storage.blob import BlobServiceClient, ContainerClient
-from app.config import Config # <--- IMPORTANT CHANGE HERE (back to app.config)
+from app.config import Config 
 
 logger = logging.getLogger(__name__)
 
@@ -51,14 +51,16 @@ class AzureClients:
     @property
     def cosmos_db_client(self):
         if self._cosmos_db_client is None:
-            if Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY:
+            # Initialize Cosmos DB client only if all required configs are present
+            if Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and \
+               Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID:
                 try:
                     self._cosmos_db_client = CosmosClient(Config.COSMOS_DB_ENDPOINT, Config.COSMOS_DB_KEY)
                     logger.info("Azure Cosmos DB Client initialized.")
                 except Exception as e:
                     logger.error(f"Failed to initialize Azure Cosmos DB Client: {e}", exc_info=True)
             else:
-                logger.warning("Cosmos DB Endpoint or Key is missing. Cosmos DB Client not initialized.")
+                logger.warning("Cosmos DB configuration is incomplete. Cosmos DB Client not initialized.")
         return self._cosmos_db_client
 
     @property

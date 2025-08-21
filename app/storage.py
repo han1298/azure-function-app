@@ -2,14 +2,14 @@ import os
 import json
 import logging
 from typing import Optional
-from app.config import Config # Import Config directly
-from app.clients import azure_clients # Import the shared AzureClients instance
+from app.config import Config 
+from app.clients import azure_clients 
 
 # Initialize logger for this module
 logger = logging.getLogger(__name__)
 
-# --- NO MODULE-LEVEL CODE ACCESSING CONFIG HERE ---
-# All initialization that relies on Config must be inside functions
+# --- NO MODULE-LEVEL CODE ACCESSING CONFIG OR INITIALIZING CLIENTS HERE ---
+# All initialization that relies on Config will now be done within functions
 # that are called explicitly from function_app.py after Config is ready.
 
 def initialize_local_storage_dirs():
@@ -19,7 +19,7 @@ def initialize_local_storage_dirs():
     """
     if Config.LOCAL_MODE:
         try:
-            # These lines are now safely inside this function
+            # These lines are safely inside this function
             os.makedirs(Config.LOCAL_DATA_DIR, exist_ok=True)
             os.makedirs(Config.LOCAL_OUTPUT_DIR, exist_ok=True)
             logger.info(f"Local data directories initialized: {Config.LOCAL_DATA_DIR}, {Config.LOCAL_OUTPUT_DIR}")
@@ -42,7 +42,8 @@ def download_text(file_name: str) -> Optional[str]:
             logger.warning(f"Local file not found for download: {file_path}")
             return None
     else:
-        # Get blob client from the shared AzureClients instance
+        # Get blob container client from the shared AzureClients instance
+        # This will trigger initialization of BlobServiceClient if not already done.
         blob_container_client = azure_clients.get_blob_container_client(Config.AZURE_STORAGE_CONTAINER_NAME)
         if not blob_container_client:
             logger.error("Blob Container Client not initialized. Cannot download text from Azure Blob Storage.")
@@ -72,7 +73,7 @@ def upload_text(file_name: str, text: str) -> bool:
             logger.error(f"Failed to write local file '{file_path}': {e}", exc_info=True)
             return False
     else:
-        # Get blob client from the shared AzureClients instance
+        # Get blob container client from the shared AzureClients instance
         blob_container_client = azure_clients.get_blob_container_client(Config.AZURE_STORAGE_CONTAINER_NAME)
         if not blob_container_client:
             logger.error("Blob Container Client not initialized. Cannot upload text to Azure Blob Storage.")
@@ -101,7 +102,7 @@ def upload_file(file_name: str, file_path: str) -> bool:
             logger.error(f"Failed to copy local file '{file_path}' to '{target_path}': {e}", exc_info=True)
             return False
     else:
-        # Get blob client from the shared AzureClients instance
+        # Get blob container client from the shared AzureClients instance
         blob_container_client = azure_clients.get_blob_container_client(Config.AZURE_STORAGE_CONTAINER_NAME)
         if not blob_container_client:
             logger.error("Blob Container Client not initialized. Cannot upload file to Azure Blob Storage.")
@@ -133,7 +134,7 @@ def delete_file(file_name: str) -> bool:
             logger.warning(f"Local file not found for deletion: {path}")
             return False
     else:
-        # Get blob client from the shared AzureClients instance
+        # Get blob container client from the shared AzureClients instance
         blob_container_client = azure_clients.get_blob_container_client(Config.AZURE_STORAGE_CONTAINER_NAME)
         if not blob_container_client:
             logger.error("Blob Container Client not initialized. Cannot delete file from Azure Blob Storage.")
