@@ -9,7 +9,7 @@ from app.config import Config
 
 logger = logging.getLogger(__name__)
 
-# Global connection object (to be managed carefully in Azure Functions for pooling)
+
 _pg_conn = None
 
 def get_pg_connection():
@@ -21,11 +21,10 @@ def get_pg_connection():
             raise ValueError("PostgreSQL connection string is missing.")
         try:
             _pg_conn = psycopg2.connect(Config.POSTGRES_CONNECTION_STRING)
-            _pg_conn.autocommit = True # Important for Azure Functions where connections might be short-lived
-            logger.info("Successfully connected to PostgreSQL.")
+            _pg_conn.autocommit = True 
         except Exception as e:
             logger.error(f"Failed to connect to PostgreSQL: {e}", exc_info=True)
-            _pg_conn = None # Ensure it's None on failure
+            _pg_conn = None 
             raise
     return _pg_conn
 
@@ -39,7 +38,7 @@ def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool 
     """
     conn = None
     try:
-        conn = get_pg_connection() # Get connection from global pool/singleton
+        conn = get_pg_connection() 
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(sql_query, params)
             if fetch_one:
@@ -48,17 +47,17 @@ def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool 
             elif fetch_all:
                 rows = cur.fetchall()
                 return [dict(row) for row in rows] if rows else []
-            return None # For INSERT/UPDATE/DELETE
+            return None 
     except psycopg2.OperationalError as e:
         logger.error(f"PostgreSQL operational error, connection might be lost: {e}", exc_info=True)
-        global _pg_conn # Invalidate global connection on operational error
+        global _pg_conn 
         if _pg_conn:
-            _pg_conn.close() # Close the problematic connection
-        _pg_conn = None # Reset to force reconnection
-        raise # Re-raise to trigger tenacity retry
+            _pg_conn.close() 
+        _pg_conn = None 
+        raise 
     except Exception as e:
         logger.error(f"Error executing SQL query: {sql_query} with params {params}: {e}", exc_info=True)
-        if conn and not conn.autocommit: # Only rollback if not in autocommit mode
+        if conn and not conn.autocommit: 
             conn.rollback() 
         raise
 
@@ -122,7 +121,7 @@ def save_restructured_document_to_postgres(doc_data: Dict[str, Any]) -> bool:
     try:
         conn = get_pg_connection()
         with conn.cursor() as cur: 
-            # 1. UPSERT into documents table
+           
             doc_upsert_sql = f"""
             INSERT INTO {Config.POSTGRES_DOCUMENTS_TABLE} (sp_id, file_name, last_modified)
             VALUES (%s, %s, %s)
@@ -133,12 +132,10 @@ def save_restructured_document_to_postgres(doc_data: Dict[str, Any]) -> bool:
             cur.execute(doc_upsert_sql, (sp_id, file_name, datetime.now(timezone.utc)))
             logger.debug(f"Upserted document {sp_id} into {Config.POSTGRES_DOCUMENTS_TABLE}.")
 
-            # 2. Delete existing sections for this document before inserting new ones
             delete_sections_sql = f"DELETE FROM {Config.POSTGRES_SECTIONS_TABLE} WHERE document_sp_id = %s;"
             cur.execute(delete_sections_sql, (sp_id,))
             logger.debug(f"Deleted existing sections for document {sp_id} from {Config.POSTGRES_SECTIONS_TABLE}.")
 
-            # 3. Insert new sections
             for section in content_sections:
                 section_id = section.get("id")
                 if not section_id:
@@ -155,7 +152,6 @@ def save_restructured_document_to_postgres(doc_data: Dict[str, Any]) -> bool:
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 );
                 """
-                # Prepare JSONB fields by serializing to JSON string
                 tables_json = json.dumps(section.get("tables")) if section.get("tables") is not None else None
                 hpl_skills_json = json.dumps(section.get("hpl_skills")) if section.get("hpl_skills") is not None else None
                 outcomes_json = json.dumps(section.get("outcomes")) if section.get("outcomes") is not None else None
@@ -166,7 +162,6 @@ def save_restructured_document_to_postgres(doc_data: Dict[str, Any]) -> bool:
                 challenge_json = json.dumps(challenge_data) if challenge_data is not None and isinstance(challenge_data, (dict, list)) else None
                 answers_json = json.dumps(section.get("answers")) if section.get("answers") is not None else None
                 
-                # Convert content_vector (list of floats) to JSON string for storage
                 content_vector_json = json.dumps(section.get("content_vector")) if section.get("content_vector") is not None else None
 
                 cur.execute(section_insert_sql, (

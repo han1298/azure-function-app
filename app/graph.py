@@ -10,8 +10,6 @@ from app.config import Config
 
 logger = logging.getLogger(__name__)
 
-# --- MSAL/Authentication Functions ---
-
 def get_graph_token() -> Optional[str]:
     """
     Acquires an access token for Microsoft Graph API using client credentials.
@@ -28,7 +26,7 @@ def get_graph_token() -> Optional[str]:
             authority=f"https://login.microsoftonline.com/{tenant_id}",
             client_credential=client_secret
         )
-        # The .default scope is a dynamic value for client credentials flow
+       
         res = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
         if "access_token" in res:
             logger.info("Successfully acquired Microsoft Graph token.")
@@ -40,7 +38,6 @@ def get_graph_token() -> Optional[str]:
         logger.error(f"Error acquiring Graph token: {e}", exc_info=True)
         return None
 
-# --- SharePoint/Graph API Utility Functions ---
 
 def get_sharepoint_site_id(graph_token: str) -> Optional[str]:
     """
@@ -88,8 +85,7 @@ def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List
     page_changes = []
     page_deletions = []
     next_link = None
-    delta_link = None # This will be the delta_checkpoint
-
+    delta_link = None 
     try:
         logger.info(f"Fetching changes from {delta_url}...")
         response = requests.get(delta_url, headers=headers, timeout=Config.HTTP_TIMEOUT)
@@ -102,8 +98,8 @@ def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List
             else:
                 page_changes.append(item)
 
-        next_link = data.get('@odata.nextLink') # For pagination within the current delta session
-        delta_link = data.get('@odata.deltaLink') # The final delta link to save for the *next* sync
+        next_link = data.get('@odata.nextLink') 
+        delta_link = data.get('@odata.deltaLink') 
 
         logger.info(f"Fetched {len(page_changes)} changes and {len(page_deletions)} deletions from current page.")
         if next_link:
@@ -115,8 +111,7 @@ def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List
 
     except requests.exceptions.RequestException as e:
         logger.error(f"Error fetching delta changes from '{delta_url}': {e}", exc_info=True)
-        return [], [], None, None # Return empty lists and None on error
-
+        return [], [], None, None 
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),

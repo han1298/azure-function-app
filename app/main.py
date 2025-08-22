@@ -9,7 +9,7 @@ from app.config import Config
 
 logger = logging.getLogger(__name__)
 
-# Global connection object (to be managed carefully in Azure Functions for pooling)
+
 _pg_conn = None
 
 def get_pg_connection():
@@ -21,11 +21,11 @@ def get_pg_connection():
             raise ValueError("PostgreSQL connection string is missing.")
         try:
             _pg_conn = psycopg2.connect(Config.POSTGRES_CONNECTION_STRING)
-            _pg_conn.autocommit = True # Important for Azure Functions where connections might be short-lived
+            _pg_conn.autocommit = True
             logger.info("Successfully connected to PostgreSQL.")
         except Exception as e:
             logger.error(f"Failed to connect to PostgreSQL: {e}", exc_info=True)
-            _pg_conn = None # Ensure it's None on failure
+            _pg_conn = None 
             raise
     return _pg_conn
 
@@ -39,7 +39,7 @@ def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool 
     """
     conn = None
     try:
-        conn = get_pg_connection() # Get connection from global pool/singleton
+        conn = get_pg_connection() 
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(sql_query, params)
             if fetch_one:
@@ -48,17 +48,17 @@ def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool 
             elif fetch_all:
                 rows = cur.fetchall()
                 return [dict(row) for row in rows] if rows else []
-            return None # For INSERT/UPDATE/DELETE
+            return None 
     except psycopg2.OperationalError as e:
         logger.error(f"PostgreSQL operational error, connection might be lost: {e}", exc_info=True)
-        global _pg_conn # Invalidate global connection on operational error
+        global _pg_conn 
         if _pg_conn:
-            _pg_conn.close() # Close the problematic connection
-        _pg_conn = None # Reset to force reconnection
-        raise # Re-raise to trigger tenacity retry
+            _pg_conn.close() 
+        _pg_conn = None 
+        raise 
     except Exception as e:
         logger.error(f"Error executing SQL query: {sql_query} with params {params}: {e}", exc_info=True)
-        if conn and not conn.autocommit: # Only rollback if not in autocommit mode
+        if conn and not conn.autocommit: 
             conn.rollback() 
         raise
 

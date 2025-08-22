@@ -15,11 +15,9 @@ class AzureClients:
     _search_data_client = None
     _cosmos_db_client = None
     _blob_service_client = None
-    # Dictionary to store container clients, keyed by container name
     _blob_container_clients = {} 
 
     def __init__(self):
-        # Clients are now initialized via properties or explicit methods
         pass
 
     @property
@@ -51,7 +49,6 @@ class AzureClients:
     @property
     def cosmos_db_client(self):
         if self._cosmos_db_client is None:
-            # Initialize Cosmos DB client only if all required configs are present
             if Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and \
                Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID:
                 try:
@@ -88,7 +85,6 @@ class AzureClients:
                 return None
             try:
                 container_client = service_client.get_container_client(container_name)
-                # Check if container exists, create if not (optional, but good for robustness)
                 if not container_client.exists():
                     container_client.create_container()
                     logger.info(f"Blob container '{container_name}' created.")

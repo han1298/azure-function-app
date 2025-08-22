@@ -13,11 +13,9 @@ from app.config import Config
 from app.embedding import generate_embeddings_for_restructured_document
 from app.indexing import upload_embedded_document_to_search
 from app.restructuring import restructure_document_to_desired_format
-from app.postgres_db import save_restructured_document_to_postgres # NEW: Import PostgreSQL save function
+from app.postgres_db import save_restructured_document_to_postgres 
 
 logger = logging.getLogger(__name__)
-
-# Document Intelligence client (initialized lazily)
 _document_intelligence_client = None
 
 def _get_document_intelligence_client() -> DocumentIntelligenceClient:
@@ -26,7 +24,7 @@ def _get_document_intelligence_client() -> DocumentIntelligenceClient:
     if _document_intelligence_client is None:
         if not Config.DI_ENDPOINT or not Config.DI_API_KEY:
             logger.error("Document Intelligence endpoint or key is not configured.")
-            return None # Return None if config is missing
+            return None 
         try:
             _document_intelligence_client = DocumentIntelligenceClient(
                 endpoint=Config.DI_ENDPOINT,
@@ -35,8 +33,8 @@ def _get_document_intelligence_client() -> DocumentIntelligenceClient:
             logger.info("Azure Document Intelligence client initialized.")
         except Exception as e:
             logger.error(f"Failed to initialize Azure Document Intelligence client: {e}", exc_info=True)
-            _document_intelligence_client = None # Reset to None on failure
-            raise # Re-raise to propagate initialization failure
+            _document_intelligence_client = None
+            raise 
     return _document_intelligence_client
 
 
@@ -84,7 +82,7 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
         logger.info(f"Successfully analyzed document '{original_file_name}'.")
         
         # Convert SDK model output to a dictionary for easier consumption by restructuring.py
-        # This mapping is still useful to standardize the input to restructuring.py
+       
         di_output_result_dict = {
             "paragraphs": [],
             "tables": [],
@@ -180,7 +178,7 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
             logger.warning(f"Failed to generate embeddings for '{original_file_name}'. Skipping further processing.")
             return False
 
-        # Step 4: Optionally Save the full restructured document with embeddings to PostgreSQL
+        # Step 4: Save the full restructured document with embeddings to PostgreSQL
         if Config.POSTGRES_ENABLED:
             logger.info(f"PostgreSQL is enabled. Attempting to save full document for '{original_file_name}' to PostgreSQL.")
             embedded_data['sp_id'] = sp_id 
@@ -208,7 +206,7 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
                 "name": original_file_name,
                 "id": sp_id,
                 "last_modified": datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
-                "indexed_sections_count": len(sections_to_upload) # Store the actual count of indexed sections
+                "indexed_sections_count": len(sections_to_upload)
             }
             return True
         else:

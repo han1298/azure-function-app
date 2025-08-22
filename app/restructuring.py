@@ -15,11 +15,9 @@ def clean_text(text: str) -> str:
     """
     if text is None:
         return ""
-    # Remove hyphens at the end of lines if the next line starts with a word char
+    
     text = re.sub(r'(\w+)-\n(\w+)', r'\1\2', text) 
-    # Replace multiple whitespace characters with a single space
     text = re.sub(r'\s{2,}', ' ', text) 
-    # Remove any double spaces that might remain after the above operations
     text = text.replace('  ', ' ') 
     return text.strip()
 
@@ -31,19 +29,15 @@ def extract_list_items(text_block: str) -> List[str]:
     if not text_block:
         return []
     items = []
-    # Pattern to match: start of line, optional whitespace, a marker (1. or - or *), 
-    # whitespace, capture content, then lookahead for next marker, newlines, or end of string.
     list_item_pattern = re.compile(
         r'^\s*(?P<marker>(?:\d+\.|\-|\*))\s*(?P<content>.*?)(?=\n\s*(?:\d+\.|\-|\*)|(?:\n{2,})|\Z)',
         re.DOTALL | re.MULTILINE
     )
-    # Add extra newlines to ensure the last item is captured by the lookahead
     matches = list_item_pattern.finditer(text_block + "\n\n\n") 
     
     for match in matches:
         item_content = match.group('content')
         items.append(clean_text(item_content))
-    # Filter out any empty strings that might result from cleaning
     return [item for item in items if item] 
 
 def extract_key_value_pairs_from_text(text_block: str) -> List[Dict[str, str]]:
@@ -54,13 +48,11 @@ def extract_key_value_pairs_from_text(text_block: str) -> List[Dict[str, str]]:
     if not text_block:
         return []
     pairs = []
-    # Pattern: start of line, optional whitespace, capture key, then colon/hyphen,
-    # capture value, then lookahead for next key-value pair or end of block.
     key_value_pattern = re.compile(
         r'^\s*(?P<key>[A-Za-z\s\-\.\']{2,}?)\s*[:\-]\s*(?P<value>.*?)(?=\n\s*[A-Za-z\s\-\.\']{2,}?\s*[:\-]|(?:\n{2,})|\Z)',
         re.DOTALL | re.MULTILINE
     )
-    # Add extra newlines to ensure the last pair is captured
+  
     matches = key_value_pattern.finditer(text_block + "\n\n") 
     for match in matches:
         pairs.append({"term": clean_text(match.group('key')), "definition": clean_text(match.group('value'))})
@@ -74,18 +66,15 @@ def extract_questions_from_text(text_block: str) -> List[str]:
     if not text_block:
         return []
     questions = []
-    # Pattern for "Qx. " type questions
+  
     q_pattern = re.compile(r'^(Q\d+\.\s*.+?)(?=\nQ\d+\.|\n\d+\.|\Z)', re.DOTALL | re.MULTILINE)
-    q_matches = q_pattern.findall(text_block + "\nQ") # Add suffix to ensure last match
-
+    q_matches = q_pattern.findall(text_block + "\nQ")
     if q_matches:
         for match in q_matches:
             questions.append(clean_text(match))
         return [q for q in questions if q]
 
-    # Fallback to general list item extraction if Qx. pattern not found
     list_questions_pattern = re.compile(r'^\s*(\d+\.\s*.+?)(?=\n\s*\d+\.|\n\n|\Z)', re.DOTALL | re.MULTILINE)
-    # Check if list pattern is present before calling extract_list_items
     if list(list_questions_pattern.finditer(text_block + "\n\n")): 
         list_questions = extract_list_items(text_block) 
         return [q for q in list_questions if q]
@@ -102,27 +91,21 @@ def extract_table_data(table: Dict[str, Any]) -> List[List[str]]:
     if not cells: 
         return table_data
 
-    # Determine maximum row and column indices to create a grid
     max_row = max(c.get("row_index", -1) for c in cells) if cells else -1
     max_col = max(c.get("column_index", -1) for c in cells) if cells else -1
 
     if max_row < 0 or max_col < 0: 
         logger.warning(f"Invalid table structure: max_row={max_row}, max_col={max_col}. Skipping table data extraction.")
         return table_data
-
-    # Initialize grid with empty strings
     grid = [['' for _ in range(max_col + 1)] for _ in range(max_row + 1)]
     for cell in cells:
         row_idx = cell.get("row_index")
         col_idx = cell.get("column_index")
         content = cell.get("content", "")
-        # Place cell content into the grid based on its row and column index
         if row_idx is not None and col_idx is not None and 0 <= row_idx <= max_row and 0 <= col_idx <= max_col:
             grid[row_idx][col_idx] = clean_text(content)
         else:
             logger.warning(f"Cell skipped due to invalid indices: row={row_idx}, col={col_idx}, content='{content[:50]}'")
-
-    # Convert the grid into the final list of lists format
     for row in grid:
         table_data.append(row)
     return table_data
@@ -146,45 +129,36 @@ def restructure_document_to_desired_format(
         Dict[str, Any]: A dictionary representing the restructured document,
                         with a 'content_sections' list.
     """
-    # Initialize the top-level restructured document structure
     restructured_doc = {
-        "document_id": os.path.splitext(file_name)[0], # Base ID derived from file name
+        "document_id": os.path.splitext(file_name)[0], 
         "file_name": file_name, 
-        "sp_id": sp_id, # Include SharePoint ID at the document level
+        "sp_id": sp_id, 
         "content_sections": []
     }
 
-    slides_data = [] # List to hold individual section (slide) documents
-
-    # Basic check for presence of paragraphs, as they form the core of text content
+    slides_data = [] 
     if not analyze_result.get("paragraphs"):
         logger.warning(f"No paragraphs found in document analysis result for '{file_name}'. Skipping restructuring.")
         return restructured_doc
 
     try:
-        # Step 1: Aggregate paragraph and table content per page
         page_content_map: Dict[int, Dict[str, Any]] = {}
         
         for paragraph in analyze_result.get("paragraphs", []):
-            # Ensure boundingRegions and pageNumber exist to associate content with a page
             if paragraph.get("boundingRegions") and len(paragraph["boundingRegions"]) > 0:
                 page_number = paragraph["boundingRegions"][0].get("pageNumber")
                 if page_number is not None:
-                    # Initialize page entry if not already present
                     if page_number not in page_content_map:
                         page_content_map[page_number] = {
                             "text_content": "",
                             "tables": [],
                             "title": None,
                         }
-                    
-                    # Distinguish titles/headers from main text content
                     content = paragraph.get("content", "")
                     if paragraph.get("role") in ["title", "pageHeader", "sectionHeading"]:
                         if page_content_map[page_number]["title"] is None:
                             page_content_map[page_number]["title"] = clean_text(content)
                         else: 
-                            # If multiple titles/headings on a page, append to text_content
                             page_content_map[page_number]["text_content"] += " " + clean_text(content)
                     else:
                         page_content_map[page_number]["text_content"] += " " + clean_text(content)
@@ -204,8 +178,6 @@ def restructure_document_to_desired_format(
                 logger.debug(f"Table skipped due to missing boundingRegions.")
 
 
-        # Step 2: Process each page as a distinct content section
-        # Iterate through sorted page numbers to maintain document order
         for page_num in sorted(page_content_map.keys()):
             page_data = page_content_map.get(page_num, {
                 "text_content": "",
@@ -213,44 +185,36 @@ def restructure_document_to_desired_format(
                 "title": None,
             })
             
-            # Determine the section title, preferring identified titles, else a generic 'Page X'
+          
             section_title = page_data["title"] if page_data["title"] else f"Page {page_num}"
             raw_page_text = page_data["text_content"].strip()
             
-            temp_full_text = raw_page_text # A mutable copy for content removal during extraction
+            temp_full_text = raw_page_text 
 
-            # Create a unique ID for each section incorporating file name, SharePoint ID, and page number
             sanitized_file_name_base = os.path.splitext(file_name)[0].lower().replace(' ', '_').replace('-', '_')
             sanitized_sp_id = sp_id.replace('-', '').lower() 
             section_id = f"{sanitized_file_name_base}_{sanitized_sp_id}_slide-{page_num}"
             
-            # Initialize the section document structure
+          
             section_doc: Dict[str, Any] = {
                 "id": section_id,
-                "document_id": restructured_doc["document_id"], # Link section back to its parent document
-                "sp_id": sp_id, # Also include SP ID at the section level for convenience
-                "slide_number": page_num,
+                "document_id": restructured_doc["document_id"], 
+                "sp_id": sp_id, 
                 "section_title": section_title,
                 "last_modified": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             }
 
-            # Extract and process tables present on the current page
+           
             current_page_tables = page_data.get("tables", [])
             extracted_structured_tables = []
             for table_obj in current_page_tables:
                 table_data = extract_table_data(table_obj) 
                 if table_data:
                     extracted_structured_tables.append(table_data)
-                    # Attempt to remove table content from the raw page text to avoid duplication
-                    # Flatten the table data to search for its content
-                    table_content_flat = " ".join([" ".join(str(cell) for cell in row) for row in table_data if row]) # Ensure row is not empty
-                    # Use re.escape for the table content to handle special regex characters
+                    table_content_flat = " ".join([" ".join(str(cell) for cell in row) for row in table_data if row]) 
                     temp_full_text = re.sub(re.escape(table_content_flat), '', temp_full_text, 1) if table_content_flat else temp_full_text
             if extracted_structured_tables:
                 section_doc["tables"] = extracted_structured_tables
-            
-            # Apply specific parsing logic based on section title keywords
-            # This large if/elif block processes structured content within each section
             if "HPL ACPS & VAAS" in section_title.upper():
                 skills_section_match = re.search(r"(?i)(Meta-thinking:.+?)(?=Which HPL skills have you used this lesson and how\?|Cultural Identity Link:|Meaningful connections:|\Z)", temp_full_text, re.DOTALL)
                 if skills_section_match:
@@ -258,7 +222,7 @@ def restructure_document_to_desired_format(
                     skills_list = [clean_text(s.strip()) for s in re.split(r'\n(?=[A-Za-z]+\-thinking:|[A-Za-z]+: as students)', skills_text) if s.strip()]
                     final_skills = []
                     for skill_phrase in skills_list:
-                        sentences = re.split(r'(?<=[.!?])\s+', skill_phrase) # Split into sentences to refine
+                        sentences = re.split(r'(?<=[.!?])\s+', skill_phrase)
                         final_skills.extend([s.strip() for s in sentences if s.strip()])
                     if final_skills:
                         section_doc["hpl_skills"] = final_skills
@@ -296,23 +260,22 @@ def restructure_document_to_desired_format(
 
             elif "SUCCESS CRITERIA" in section_title.upper():
                 found_criteria = []
-                # First, try to extract from tables (if present and structured)
                 if "tables" in section_doc: 
                     for table_data_list in section_doc["tables"]: 
                         for row in table_data_list: 
-                            if len(row) > 1 and row[0].isdigit(): # Simple check for numerical ID
+                            if len(row) > 1 and row[0].isdigit(): 
                                 try:
                                     found_criteria.append({"id": int(row[0]), "description": clean_text(row[1])})
                                 except ValueError:
-                                    pass # Skip if conversion to int fails
-                # If no criteria found in tables, try extracting from text as list items
+                                    pass 
+  
                 if not found_criteria: 
                     criteria_list = extract_list_items(temp_full_text)
                     found_criteria = [{"id": i + 1, "description": item} for i, item in enumerate(criteria_list)]
                 
                 if found_criteria:
                     section_doc["criteria"] = found_criteria
-                    # Remove extracted criteria from the main text
+
                     for item_dict in found_criteria:
                         pattern_to_remove = r'(?m)^\s*(?:\d+\.|\-|\*)\s*' + re.escape(item_dict['description'])
                         try:
@@ -324,11 +287,9 @@ def restructure_document_to_desired_format(
 
             elif "KEY VOCABULARY" in section_title.upper():
                 found_vocab = []
-                # First, try to extract from tables
                 if "tables" in section_doc: 
                     for table_data_list in section_doc["tables"]: 
                         for row in table_data_list: 
-                            # Check if the first cell contains a colon or hyphen, or if both cells have content
                             if len(row) >= 2 and (':' in row[0] or '-' in row[0]): 
                                 term_val = clean_text(row[0].split(':', 1)[0].split('-', 1)[0])
                                 def_val = clean_text(row[1])
@@ -336,32 +297,29 @@ def restructure_document_to_desired_format(
                                     found_vocab.append({"term": term_val, "definition": def_val})
                             elif len(row) >= 2 and row[0] and row[1]: 
                                 found_vocab.append({"term": clean_text(row[0]), "definition": clean_text(row[1])})
-                # If no vocabulary found in tables, try extracting from text as key-value pairs
                 if not found_vocab: 
                     found_vocab = extract_key_value_pairs_from_text(temp_full_text)
 
                 if found_vocab:
                     section_doc["vocabulary"] = found_vocab
-                    # Remove extracted vocabulary from the main text
+
                     for item_dict in found_vocab:
                         try:
                             combined_text = f"{item_dict['term']}:{item_dict['definition']}"
                             if combined_text in temp_full_text:
                                 temp_full_text = temp_full_text.replace(combined_text, '', 1)
-                            else: # Fallback to removing parts if exact match fails
+                            else: 
                                 temp_full_text = temp_full_text.replace(item_dict['term'], '', 1).replace(item_dict['definition'], '', 1).strip()
                         except Exception as e:
                             logger.error(f"Error replacing vocabulary term/def: {e} for term: '{item_dict['term']}', def: '{item_dict['definition']}'")
                             pass
                 temp_full_text = clean_text(temp_full_text)
-                # Remove common numerical patterns that might be mistaken for vocabulary in the remaining text
                 temp_full_text = re.sub(r'\b\d+\s*\n\s*\d+\b|\b[A-Za-z]{1}\s*\d+\b', '', temp_full_text).strip()
 
             elif "GL PRACTICE" in section_title.upper() or "AFL.1" in section_title.upper() or "AFL.2" in section_title.upper() or "CHALLENGE" in section_title.upper():
                 questions = extract_questions_from_text(temp_full_text)
                 if questions:
                     section_doc["questions"] = questions
-                    # Remove extracted questions from the main text
                     for q_text in questions:
                         pattern_to_remove = r'(?m)^\s*(?:Q?\d+\.\s*)?' + re.escape(q_text)
                         try:
@@ -371,20 +329,17 @@ def restructure_document_to_desired_format(
                             pass
                 temp_full_text = clean_text(temp_full_text)
 
-                # Special handling for Challenge section with prompt and answer
                 challenge_match = re.search(r"(?i)Challenge:\s*(.+?)(?:\nAnswer:|\Z)", temp_full_text, re.DOTALL)
                 challenge_answer_match = re.search(r"(?i)Answer:\s*(.+)", temp_full_text, re.DOTALL)
                 
                 if challenge_match:
                     challenge_prompt = clean_text(challenge_match.group(1))
-                    # Remove common classification boilerplate
                     if "Classification: General Internal Purpose" in challenge_prompt:
                         challenge_prompt = challenge_prompt.replace("Classification: General Internal Purpose", "").strip()
                     
                     section_doc["challenge"] = {"prompt": challenge_prompt}
                     temp_full_text = temp_full_text.replace(challenge_match.group(0), '', 1).strip()
 
-                    # Only link answer if it appears after the challenge prompt
                     if challenge_answer_match and challenge_answer_match.start() > challenge_match.end(): 
                         section_doc["challenge"]["answer"] = clean_text(challenge_answer_match.group(1))
                         if "Classification: General Internal Purpose" in section_doc["challenge"]["answer"]:
@@ -395,7 +350,7 @@ def restructure_document_to_desired_format(
                     answers = extract_list_items(temp_full_text)
                     if answers:
                         section_doc["answers"] = answers
-                        # Remove extracted answers from the main text
+                        
                         for ans_text in answers:
                             pattern_to_remove = r'(?m)^\s*(?:\d+\.\s*)?' + re.escape(ans_text)
                             try:
@@ -440,7 +395,6 @@ def restructure_document_to_desired_format(
 
     except (KeyError, IndexError, TypeError) as e:
         logger.error(f"Error during restructuring for file '{file_name}': {e}. Analyze result might be in an unexpected format or parsing logic failed.", exc_info=True)
-        # In case of an error, still return what was processed so far
         restructured_doc["content_sections"] = slides_data
         return restructured_doc 
 

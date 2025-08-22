@@ -8,10 +8,6 @@ import logging
 import time
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from datetime import datetime, timezone 
-
-# --- START: Robust Local Settings Loading ---
-# This block attempts to load environment variables from local.settings.json
-# if running locally and not already loaded.
 settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
 if os.path.exists(settings_path):
     with open(settings_path, 'r') as f:
@@ -25,15 +21,10 @@ if os.path.exists(settings_path):
             logging.warning(f"Failed to parse local.settings.json: {e}")
         except Exception as e:
             logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
-# --- END: Robust Local Settings Loading ---
-
-# Add the 'app' directory to sys.path to enable importing custom modules
 current_dir = os.path.dirname(os.path.abspath(__file__))
 app_dir = os.path.join(current_dir, 'app')
 if app_dir not in sys.path:
     sys.path.insert(0, app_dir)
-
-# Import Config and all necessary app components from the 'app' package
 from app.config import Config
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
 from app.document_intelligence import analyze_pdf_bytes_and_upload
@@ -43,15 +34,12 @@ from app.storage import initialize_local_storage_dirs, delete_file
 from app.clients import azure_clients 
 from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection 
 
-# Import validate_indexing from app.validation for comprehensive validation reporting
+
 from app.validation import validate_indexing
-
-
-# Configure logging for the function app
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Initialize the Azure Functions App with HTTP auth level
+
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 @app.route(route="delta_sync", auth_level=func.AuthLevel.FUNCTION, methods=["GET", "POST"])
@@ -103,28 +91,19 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
 
     # Step 6: Load existing ID mapping (SharePoint ID to processed file name)
     id_mapping = load_mapping() or {}
-    
-    # Lists to store items fetched from Graph API's delta feed
     fetched_changed_items = []
     fetched_deleted_items = []
 
-    # Construct the base delta URL for SharePoint folder
     delta_url_base = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drive/root:/{Config.FOLDER_PATH}:/delta"
-    
-    # Load the last saved delta link to continue from where we left off, or start fresh
     delta_url = load_delta_link() 
     if not delta_url:
-        # If no saved delta link, start a full delta sync from the base URL
         delta_url = delta_url_base
         logger.info("No previous delta link found. Starting a full delta sync.")
     else:
         logger.info(f"Continuing delta sync from saved delta link: {delta_url}")
-
-    # Initialize delta_checkpoint to None; it will store the latest deltaLink from Graph API
     delta_checkpoint = None 
 
     # Step 7: Fetch all delta changes by iterating through nextLink if present
-    # This loop continues until all pages of delta changes are retrieved
     while delta_url:
         try:
             # Call helper function to fetch a page of delta changes
@@ -326,13 +305,13 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             "failed_processing_step_names": failed_processing_step_names
         },
         "deleted_ids": deleted_sp_ids_summary, 
-        "final_id_mapping_size": len(id_mapping), # Number of documents currently tracked in the mapping
-        "validation_results": validation_results # Include the detailed validation results
+        "final_id_mapping_size": len(id_mapping), 
+        "validation_results": validation_results 
     }
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
 
-    # Close PostgreSQL connection at the end of function execution (important for functions)
+    
     if Config.POSTGRES_ENABLED:
         close_pg_connection() 
 

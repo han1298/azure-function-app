@@ -13,10 +13,10 @@ def load_mapping() -> Optional[Dict[str, Any]]:
         txt = download_text(Config.ID_MAPPING_BLOB) 
         if txt:
             return json.loads(txt)
-        return {} # Return empty dict for consistency if no mapping file
+        return {} 
     except Exception as e:
         logger.warning(f"Failed to load ID mapping: {e}. Starting fresh.", exc_info=True)
-        return {} # Return empty dict on error
+        return {} 
 
 def save_mapping(mapping: Dict[str, Any]):
     """Saves the ID mapping to storage."""
@@ -34,7 +34,6 @@ def load_delta_link() -> Optional[str]:
                 j = json.loads(txt)
                 return j.get("deltaLink")
             except json.JSONDecodeError:
-                # Handle cases where it might be plain text or invalid JSON from older versions
                 logger.warning(f"Could not parse delta token JSON. Returning raw text or None. Raw content: {txt[:100]}...")
                 return txt.strip()
         return None
@@ -45,7 +44,6 @@ def load_delta_link() -> Optional[str]:
 def save_delta_link(delta_link: str):
     """Saves the delta link to storage. Includes folder path and timestamp for context."""
     try:
-        # FOLDER_PATH now comes from Config
         payload = {"folder": Config.FOLDER_PATH, "timestamp": int(time.time()), "deltaLink": delta_link}
         upload_text(Config.DELTA_TOKEN_BLOB, json.dumps(payload)) 
     except Exception as e:
