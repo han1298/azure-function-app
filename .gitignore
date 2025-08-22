@@ -47,3 +47,4 @@ host.json
 *.pptx
 *.pdf
 delta_token.json
+.venv

@@ -56,7 +56,7 @@ def create_or_update_search_index() -> bool:
             # --- ADDED document_id field ---
             SearchableField(name="document_id", type=SearchFieldDataType.String, searchable=True, filterable=True, sortable=True),
             # --- End ADDED document_id field ---
-            SimpleField(name="slide_number", type=SearchFieldDataType.Int32, filterable=True),
+            SimpleField(name="slide_number", type=SearchFieldDataType.Int32, filterable=True, sortable=True), # 'sortable=True' is key here
             SearchableField(name="section_title", type=SearchFieldDataType.String, searchable=True, filterable=True, sortable=True, facetable=True),
             SearchableField(name="content", type=SearchFieldDataType.String, searchable=True, analyzer_name="en.microsoft"),
             SearchField(name="content_vector", type=SearchFieldDataType.Collection(SearchFieldDataType.Single),

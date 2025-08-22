@@ -421,22 +421,20 @@ def restructure_document_to_desired_format(
                     }
                     temp_full_text = temp_full_text.replace(outcomes_match.group(0), '', 1).strip()
                 
-                # Any remaining text in reflection section is treated as notes
                 if temp_full_text.strip():
                     section_doc["reflection_notes"] = temp_full_text.strip()
-                    temp_full_text = "" # Mark as consumed
+                    temp_full_text = "" 
 
 
-            # Final cleaning of common boilerplate text from the remaining content
             temp_full_text = re.sub(r"Classification: General Internal Purpose", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"White Rose MATHS|White Rose Education \d{4}", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Metathinking Falcon|Analysing Owl|Realising Ant|Linking Spider|Creating Camel|Empathetic Dolphin|Hard-working Beaver", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Which HPL character have you used in this lesson\?\nWhich HPL skills have you used this lesson and how\?", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Remember to self-assess your learning against the success criteria\.", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Visual Keys\s*Higher order thinking question\s*timer/fluency\s*Collaboration\s*Creativity\s*Communication\s*Courage\s*Critical thinking\s*Talk to your partner\s*Assessment for learning", "", temp_full_text, flags=re.IGNORECASE)
-            temp_full_text = clean_text(temp_full_text) # One final clean
+            temp_full_text = clean_text(temp_full_text)
 
-            section_doc["content"] = temp_full_text.strip() # The remaining text is the general content of the section
+            section_doc["content"] = temp_full_text.strip() 
 
             slides_data.append(section_doc)
 

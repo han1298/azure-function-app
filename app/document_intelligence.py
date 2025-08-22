@@ -10,10 +10,10 @@ from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import HttpResponseError
 from datetime import datetime, timezone
 from app.config import Config
-from app.embedding import generate_embeddings_for_restructured_document, save_embedded_document_to_cosmos_db
+from app.embedding import generate_embeddings_for_restructured_document
 from app.indexing import upload_embedded_document_to_search
 from app.restructuring import restructure_document_to_desired_format
-
+from app.postgres_db import save_restructured_document_to_postgres # NEW: Import PostgreSQL save function
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,8 @@ def _get_document_intelligence_client() -> DocumentIntelligenceClient:
     global _document_intelligence_client
     if _document_intelligence_client is None:
         if not Config.DI_ENDPOINT or not Config.DI_API_KEY:
-            raise EnvironmentError("Document Intelligence endpoint or key is not configured.")
+            logger.error("Document Intelligence endpoint or key is not configured.")
+            return None # Return None if config is missing
         try:
             _document_intelligence_client = DocumentIntelligenceClient(
                 endpoint=Config.DI_ENDPOINT,
@@ -34,6 +35,7 @@ def _get_document_intelligence_client() -> DocumentIntelligenceClient:
             logger.info("Azure Document Intelligence client initialized.")
         except Exception as e:
             logger.error(f"Failed to initialize Azure Document Intelligence client: {e}", exc_info=True)
+            _document_intelligence_client = None # Reset to None on failure
             raise # Re-raise to propagate initialization failure
     return _document_intelligence_client
 
@@ -55,7 +57,7 @@ def analyze_document_with_retry(client, document_bytes):
 def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_id: str, id_mapping: Dict[str, Any]) -> bool:
     """
     Orchestrates the analysis of PDF bytes using Document Intelligence,
-    restructuring the output, generating embeddings, optionally saving to Cosmos DB,
+    restructuring the output, generating embeddings, optionally saving to PostgreSQL,
     and uploading to Azure AI Search. Updates the id_mapping upon success.
 
     Args:
@@ -82,6 +84,7 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
         logger.info(f"Successfully analyzed document '{original_file_name}'.")
         
         # Convert SDK model output to a dictionary for easier consumption by restructuring.py
+        # This mapping is still useful to standardize the input to restructuring.py
         di_output_result_dict = {
             "paragraphs": [],
             "tables": [],
@@ -99,9 +102,6 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
                     for br_obj in p_obj.bounding_regions:
                         polygon_points = []
                         if br_obj.polygon:
-                            # Handle polygon points as flat list of floats or as Point objects
-                            # DocumentIntelligenceClient usually returns List[Point], where Point has x, y.
-                            # However, if it returns a flat list of floats (e.g., [x1, y1, x2, y2, ...]), we need to pair them up.
                             if all(isinstance(p, (float, int)) for p in br_obj.polygon):
                                 for i in range(0, len(br_obj.polygon), 2):
                                     if i + 1 < len(br_obj.polygon):
@@ -109,7 +109,6 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
                                     else:
                                         logger.warning(f"Skipping odd-numbered polygon point for paragraph bounding region: {br_obj.polygon[i]}.")
                             else:
-                                # Assume it's a list of Point objects (or similar)
                                 for pt in br_obj.polygon:
                                     if hasattr(pt, 'x') and hasattr(pt, 'y'):
                                         polygon_points.append({"x": pt.x, "y": pt.y})
@@ -134,14 +133,12 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
                             "content": cell_obj.content,
                             "row_index": cell_obj.row_index,
                             "column_index": cell_obj.column_index,
-                            # Add other relevant cell properties if needed (e.g., bounding_regions)
                         }
                         table_dict["cells"].append(cell_dict)
                 if t_obj.bounding_regions:
                     for br_obj in t_obj.bounding_regions:
                         polygon_points = []
                         if br_obj.polygon:
-                            # Handle polygon points as flat list of floats or as Point objects
                             if all(isinstance(p, (float, int)) for p in br_obj.polygon):
                                 for i in range(0, len(br_obj.polygon), 2):
                                     if i + 1 < len(br_obj.polygon):
@@ -172,7 +169,6 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
                 di_output_result_dict["pages"].append(page_dict)
         
         # Step 2: Restructure the data to the desired format
-        # Pass sp_id to restructure_document_to_desired_format
         restructured_data = restructure_document_to_desired_format(di_output_result_dict, original_file_name, sp_id)
         if not restructured_data or not restructured_data.get('content_sections'):
             logger.warning(f"No content sections extracted after restructuring for '{original_file_name}'. Skipping.")
@@ -184,19 +180,18 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
             logger.warning(f"Failed to generate embeddings for '{original_file_name}'. Skipping further processing.")
             return False
 
-        # Step 4: Optional Save the full restructured document with embeddings to Cosmos DB
-        cosmos_db_save_attempted = False
-        if Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and \
-           Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID:
-            cosmos_db_save_attempted = True
-            logger.info(f"Cosmos DB fully configured. Attempting to save full document for '{original_file_name}' to Cosmos DB.")
-            cosmos_db_save_success = save_embedded_document_to_cosmos_db(embedded_data, sp_id) 
-            if not cosmos_db_save_success:
-                logger.error(f"Failed to save full document for '{original_file_name}' to Cosmos DB. This will not stop AI Search indexing.")
+        # Step 4: Optionally Save the full restructured document with embeddings to PostgreSQL
+        if Config.POSTGRES_ENABLED:
+            logger.info(f"PostgreSQL is enabled. Attempting to save full document for '{original_file_name}' to PostgreSQL.")
+            embedded_data['sp_id'] = sp_id 
+            embedded_data['file_name'] = original_file_name
+            postgres_save_success = save_restructured_document_to_postgres(embedded_data)
+            if not postgres_save_success:
+                logger.error(f"Failed to save full document to PostgreSQL for '{original_file_name}'. This will not stop AI Search indexing.")
             else:
-                logger.info(f"Successfully saved document to Cosmos DB for '{original_file_name}'.")
+                logger.info(f"Successfully saved document to PostgreSQL for '{original_file_name}'.")
         else:
-            logger.info("Cosmos DB configuration is incomplete or missing. Skipping Cosmos DB save for this document.")
+            logger.info("PostgreSQL is disabled via configuration. Skipping PostgreSQL save for this document.")
 
         # Step 5: Upload to Azure Search
         sections_to_upload = embedded_data.get('content_sections', [])
@@ -219,7 +214,6 @@ def analyze_pdf_bytes_and_upload(pdf_bytes: bytes, original_file_name: str, sp_i
         else:
             logger.error(f"Failed to upload documents for '{original_file_name}'.")
             return False
-
 
     except HttpResponseError as e:
         logger.error(f"Azure Document Intelligence API error for '{original_file_name}': {e}", exc_info=True)

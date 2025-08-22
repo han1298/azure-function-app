@@ -37,10 +37,11 @@ if app_dir not in sys.path:
 from app.config import Config
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
 from app.document_intelligence import analyze_pdf_bytes_and_upload
-from app.indexing import create_or_update_search_index
+from app.indexing import create_or_update_search_index 
 from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
 from app.storage import initialize_local_storage_dirs, delete_file
-from app.clients import azure_clients  # Ensure this import is present for shared clients
+from app.clients import azure_clients 
+from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection 
 
 # Import validate_indexing from app.validation for comprehensive validation reporting
 from app.validation import validate_indexing
@@ -57,7 +58,7 @@ app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     """
     Azure Function HTTP Trigger for performing a delta synchronization of SharePoint documents.
-    It fetches changes from SharePoint, processes documents, optionally saves them to Cosmos DB,
+    It fetches changes from SharePoint, processes documents, optionally saves them to PostgreSQL,
     indexes them into Azure AI Search, and provides a detailed summary report.
     """
     logger.info("Delta sync function triggered.")
@@ -72,25 +73,35 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     # Step 1: Initialize local storage directories (for LOCAL_MODE)
     initialize_local_storage_dirs()
 
-    # Step 2: Ensure Azure AI Search index exists and is up-to-date
-    # This function in app.indexing.py is designed to delete and recreate the index if it exists.
+    # Step 2: Initialize PostgreSQL tables (will create if not exist) if enabled
+    if Config.POSTGRES_ENABLED:
+        try:
+            create_tables()
+        except Exception as e:
+            logger.error(f"Failed to initialize PostgreSQL tables: {e}", exc_info=True)
+            return func.HttpResponse(f"PostgreSQL Initialization Error: {e}", status_code=500)
+    else:
+        logger.info("PostgreSQL is disabled via configuration. Skipping table creation.")
+
+
+    # Step 3: Ensure Azure AI Search index exists and is up-to-date
     if not create_or_update_search_index(): 
         logger.error("Failed to create or update search index. Aborting sync.")
         return func.HttpResponse("Failed to create or update search index.", status_code=500)
 
-    # Step 3: Obtain Microsoft Graph API token for SharePoint access
+    # Step 4: Obtain Microsoft Graph API token for SharePoint access
     graph_token = get_graph_token()
     if not graph_token:
         logger.error("Unable to obtain Graph token. Check Azure AD application registration and secrets.")
         return func.HttpResponse("Unable to obtain Graph token", status_code=500)
 
-    # Step 4: Retrieve SharePoint Site ID
+    # Step 5: Retrieve SharePoint Site ID
     site_id = get_sharepoint_site_id(graph_token)
     if not site_id:
         logger.error("Failed to retrieve SharePoint Site ID. Aborting sync.")
         return func.HttpResponse("Failed to retrieve SharePoint Site ID.", status_code=500)
 
-    # Step 5: Load existing ID mapping (SharePoint ID to processed file name)
+    # Step 6: Load existing ID mapping (SharePoint ID to processed file name)
     id_mapping = load_mapping() or {}
     
     # Lists to store items fetched from Graph API's delta feed
@@ -112,7 +123,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     # Initialize delta_checkpoint to None; it will store the latest deltaLink from Graph API
     delta_checkpoint = None 
 
-    # Step 6: Fetch all delta changes by iterating through nextLink if present
+    # Step 7: Fetch all delta changes by iterating through nextLink if present
     # This loop continues until all pages of delta changes are retrieved
     while delta_url:
         try:
@@ -139,7 +150,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             logger.error(f"Failed to fetch delta changes after retries: {e}", exc_info=True)
             return func.HttpResponse(f"Error during delta sync API call: {e}", status_code=500)
 
-    # Step 7: Save the new delta link for the next run
+    # Step 8: Save the new delta link for the next run
     if delta_checkpoint: # Only save if a delta link was provided by Graph API
         save_delta_link(delta_checkpoint)
         logger.info(f"Saved new delta link: {delta_checkpoint}")
@@ -158,7 +169,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     failed_processing_step_names = []
     deleted_sp_ids_summary = [] # To list IDs of deleted items in the final report
 
-    # Step 8: Process deleted items first
+    # Step 9: Process deleted items first
     logger.info(f"Processing {len(fetched_deleted_items)} detected deletions.")
     for item in fetched_deleted_items: 
         sp_id_to_delete = item.get('id')
@@ -170,27 +181,39 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
 
         # Check if the deleted item was previously indexed based on id_mapping
         if sp_id_to_delete in id_mapping:
-            logger.info(f"Removing SharePoint ID '{sp_id_to_delete}' from id_mapping and attempting to delete associated file: '{name_of_deleted_item}'.")
+            logger.info(f"Removing SharePoint ID '{sp_id_to_delete}' from id_mapping and attempting to delete associated data for: '{name_of_deleted_item}'.")
             
             # Retrieve the item data which contains the 'name' (original_file_name) for storage deletion
             item_data_from_mapping = id_mapping.pop(sp_id_to_delete, None)
             if item_data_from_mapping and "name" in item_data_from_mapping:
                 file_name_for_storage_deletion = item_data_from_mapping["name"]
+                
+                # Delete from Blob Storage
                 try:
-                    # 'delete_file' expects the file name as stored in storage
                     delete_file(file_name_for_storage_deletion) 
-                    logger.info(f"Successfully deleted stored file for '{file_name_for_storage_deletion}'.")
+                    logger.info(f"Successfully deleted stored file for '{file_name_for_storage_deletion}' from Blob Storage.")
                 except Exception as e:
-                    logger.error(f"Error deleting stored file '{file_name_for_storage_deletion}': {e}", exc_info=True)
+                    logger.error(f"Error deleting stored file '{file_name_for_storage_deletion}' from Blob Storage: {e}", exc_info=True)
+                
+                # Delete from PostgreSQL if enabled
+                if Config.POSTGRES_ENABLED:
+                    try:
+                        delete_document_from_postgres(sp_id_to_delete)
+                        logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
+                    except Exception as e:
+                        logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
+                else:
+                    logger.info(f"PostgreSQL is disabled. Skipping deletion from PostgreSQL for {sp_id_to_delete}.")
+
             else:
-                logger.warning(f"File name not found in id_mapping for deleted item '{sp_id_to_delete}'. Cannot delete physical file from storage.")
+                logger.warning(f"File name not found in id_mapping for deleted item '{sp_id_to_delete}'. Cannot delete physical file from storage and Postgres.")
 
             save_mapping(id_mapping) # Save mapping after each deletion to persist state
             deleted_sp_ids_summary.append(sp_id_to_delete) # Add to summary list for reporting
         else:
             logger.info(f"Deleted item '{name_of_deleted_item}' (ID: {sp_id_to_delete}) not found in ID mapping. Skipping physical deletion (already gone or not indexed previously).")
 
-    # Step 9: Process new or modified items
+    # Step 10: Process new or modified items
     logger.info(f"Processing {len(fetched_changed_items)} new/updated items retrieved from SharePoint delta feed.")
 
     for item in fetched_changed_items: 
@@ -254,7 +277,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 continue
 
             # Call the main processing function which handles Document Intelligence, embeddings,
-            # optional Cosmos DB save, and Azure AI Search upload.
+            # PostgreSQL save, and Azure AI Search upload.
             processing_successful_flag = analyze_pdf_bytes_and_upload(pdf_bytes, base_name, sp_id, id_mapping)
             if processing_successful_flag:
                 processed_successfully_count += 1
@@ -272,10 +295,10 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             failed_processing_step_count += 1
             failed_processing_step_names.append(name)
 
-    # Step 10: Save the final ID mapping after all processing is done
+    # Step 11: Save the final ID mapping after all processing is done
     save_mapping(id_mapping) 
 
-    # Step 11: Run comprehensive validation against Azure AI Search and (optionally) Cosmos DB
+    # Step 12: Run comprehensive validation against Azure AI Search and (optionally) PostgreSQL
     validation_results = {} 
     try:
         validation_results = validate_indexing(
@@ -286,10 +309,9 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         )
     except Exception as e:
         logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
-        # Add a generic error message to the validation results if the validation itself failed
         validation_results["errors"].append(f"Validation process encountered an error: {e}")
 
-    # Step 12: Prepare and return the comprehensive summary report
+    # Step 13: Prepare and return the comprehensive summary report
     summary = {
         "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
         "total_items_retrieved_from_sharepoint": total_items_retrieved,
@@ -310,10 +332,8 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
 
-    # Final check and logging for Cosmos DB status (the actual saving happens earlier)
-    if not (Config.COSMOS_DB_ENDPOINT and Config.COSMOS_DB_KEY and 
-            Config.COSMOS_DB_DATABASE_ID and Config.COSMOS_DB_CONTAINER_ID):
-        logger.warning("Cosmos DB config missing or incomplete, documents were not saved to Cosmos DB.")
+    # Close PostgreSQL connection at the end of function execution (important for functions)
+    if Config.POSTGRES_ENABLED:
+        close_pg_connection() 
 
     return func.HttpResponse(json.dumps(summary), mimetype="application/json", status_code=200)
-
