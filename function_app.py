@@ -8,6 +8,8 @@ import logging
 import time
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from datetime import datetime, timezone 
+
+# Load local settings if available
 settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
 if os.path.exists(settings_path):
     with open(settings_path, 'r') as f:
@@ -21,10 +23,14 @@ if os.path.exists(settings_path):
             logging.warning(f"Failed to parse local.settings.json: {e}")
         except Exception as e:
             logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
+
+# Add app directory to Python path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 app_dir = os.path.join(current_dir, 'app')
 if app_dir not in sys.path:
     sys.path.insert(0, app_dir)
+
+# Import all necessary modules
 from app.config import Config
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
 from app.document_intelligence import analyze_pdf_bytes_and_upload
@@ -33,13 +39,14 @@ from app.state_management import load_mapping, save_mapping, load_delta_link, sa
 from app.storage import initialize_local_storage_dirs, delete_file
 from app.clients import azure_clients 
 from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection 
-
-
 from app.validation import validate_indexing
+from app.sharepoint_sync_logs import log_sync_operation  # Import logging functionality
+
+# Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-
+# Initialize Azure Function App
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 @app.route(route="delta_sync", auth_level=func.AuthLevel.FUNCTION, methods=["GET", "POST"])
@@ -47,7 +54,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     """
     Azure Function HTTP Trigger for performing a delta synchronization of SharePoint documents.
     It fetches changes from SharePoint, processes documents, optionally saves them to PostgreSQL,
-    indexes them into Azure AI Search, and provides a detailed summary report.
+    indexes them into Azure AI Search, logs all operations, and provides a detailed summary report.
     """
     logger.info("Delta sync function triggered.")
 
@@ -70,7 +77,6 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             return func.HttpResponse(f"PostgreSQL Initialization Error: {e}", status_code=500)
     else:
         logger.info("PostgreSQL is disabled via configuration. Skipping table creation.")
-
 
     # Step 3: Ensure Azure AI Search index exists and is up-to-date
     if not create_or_update_search_index(): 
@@ -146,6 +152,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     skipped_by_filter_names = []
     failed_download_names = []
     failed_processing_step_names = []
+    processed_names = []  # Track successfully processed files for logging compatibility
     deleted_sp_ids_summary = [] # To list IDs of deleted items in the final report
 
     # Step 9: Process deleted items first
@@ -167,22 +174,39 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             if item_data_from_mapping and "name" in item_data_from_mapping:
                 file_name_for_storage_deletion = item_data_from_mapping["name"]
                 
-                # Delete from Blob Storage
                 try:
+                    # Delete from Blob Storage
                     delete_file(file_name_for_storage_deletion) 
                     logger.info(f"Successfully deleted stored file for '{file_name_for_storage_deletion}' from Blob Storage.")
+                    
+                    # Delete from PostgreSQL if enabled
+                    if Config.POSTGRES_ENABLED:
+                        try:
+                            delete_document_from_postgres(sp_id_to_delete)
+                            logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
+                        except Exception as e:
+                            logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
+                    else:
+                        logger.info(f"PostgreSQL is disabled. Skipping deletion from PostgreSQL for {sp_id_to_delete}.")
+
+                    # Log successful deletion operation
+                    log_sync_operation(
+                        file_id=sp_id_to_delete,
+                        success=True,
+                        status_code=200,
+                        log_message="File deleted successfully"
+                    )
+                    
                 except Exception as e:
                     logger.error(f"Error deleting stored file '{file_name_for_storage_deletion}' from Blob Storage: {e}", exc_info=True)
-                
-                # Delete from PostgreSQL if enabled
-                if Config.POSTGRES_ENABLED:
-                    try:
-                        delete_document_from_postgres(sp_id_to_delete)
-                        logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
-                    except Exception as e:
-                        logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
-                else:
-                    logger.info(f"PostgreSQL is disabled. Skipping deletion from PostgreSQL for {sp_id_to_delete}.")
+                    
+                    # Log failed deletion operation
+                    log_sync_operation(
+                        file_id=sp_id_to_delete,
+                        success=False,
+                        status_code=500,
+                        log_message=f"Error deleting file: {str(e)}"
+                    )
 
             else:
                 logger.warning(f"File name not found in id_mapping for deleted item '{sp_id_to_delete}'. Cannot delete physical file from storage and Postgres.")
@@ -247,6 +271,14 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 failed_download_count += 1
                 failed_download_names.append(name)
                 logger.error(f"Download failed for '{name}', cannot proceed with processing. Skipping.")
+                
+                # Log failed download
+                log_sync_operation(
+                    file_id=sp_id,
+                    success=False,
+                    status_code=500,
+                    log_message=f"Download failed for file: {name}"
+                )
                 continue
 
             if len(pdf_bytes) < 1000: # Assuming less than 1KB PDF is too small to be meaningful
@@ -258,21 +290,57 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             # Call the main processing function which handles Document Intelligence, embeddings,
             # PostgreSQL save, and Azure AI Search upload.
             processing_successful_flag = analyze_pdf_bytes_and_upload(pdf_bytes, base_name, sp_id, id_mapping)
+            
             if processing_successful_flag:
                 processed_successfully_count += 1
+                processed_names.append(name)  # Add to processed names list
                 logger.info(f"Successfully processed and indexed: {name} (SharePoint ID: {sp_id})")
+                
+                # Log successful processing
+                log_sync_operation(
+                    file_id=sp_id,
+                    success=True,
+                    status_code=200,
+                    log_message=f"Successfully processed file: {name}"
+                )
             else:
                 logger.error(f"Failed to fully process and upload '{name}' (SharePoint ID: {sp_id}). Skipping.")
                 failed_processing_step_count += 1
                 failed_processing_step_names.append(name)
+                
+                # Log failed processing
+                log_sync_operation(
+                    file_id=sp_id,
+                    success=False,
+                    status_code=500,
+                    log_message=f"Error processing file {name}: Processing failed during analyze_pdf_bytes_and_upload"
+                )
+                
         except requests.exceptions.RequestException as e:
             logger.error(f"Error downloading PDF for '{name}' (SharePoint ID: {sp_id}): {e}", exc_info=True)
             failed_download_count += 1
             failed_download_names.append(name)
+            
+            # Log failed download due to request exception
+            log_sync_operation(
+                file_id=sp_id,
+                success=False,
+                status_code=500,
+                log_message=f"Error downloading file {name}: {str(e)}"
+            )
+            
         except Exception as e:
             logger.error(f"Unhandled error during processing of '{name}' (SharePoint ID: {sp_id}): {e}", exc_info=True)
             failed_processing_step_count += 1
             failed_processing_step_names.append(name)
+            
+            # Log unhandled error
+            log_sync_operation(
+                file_id=sp_id,
+                success=False,
+                status_code=500,
+                log_message=f"Error processing file {name}: {str(e)}"
+            )
 
     # Step 11: Save the final ID mapping after all processing is done
     save_mapping(id_mapping) 
@@ -288,13 +356,14 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         )
     except Exception as e:
         logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
-        validation_results["errors"].append(f"Validation process encountered an error: {e}")
+        validation_results = {"errors": [f"Validation process encountered an error: {e}"]}
 
     # Step 13: Prepare and return the comprehensive summary report
     summary = {
         "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
         "total_items_retrieved_from_sharepoint": total_items_retrieved,
         "processed_successfully_count": processed_successfully_count,
+        "processed_names": processed_names,  # Include for backward compatibility with original logging
         "skipped_summary": {
             "total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
             "skipped_by_filter_count": skipped_by_filter_count,
@@ -311,7 +380,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
 
-    
+    # Close PostgreSQL connection if enabled
     if Config.POSTGRES_ENABLED:
         close_pg_connection() 
 
