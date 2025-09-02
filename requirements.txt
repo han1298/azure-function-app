@@ -17,3 +17,4 @@ azure-core
 azure-functions
 azure-storage-blob
 psycopg2-binary>=2.9.0
+psycopg2

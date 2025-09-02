@@ -1,6 +1,6 @@
 import os
 import psycopg2
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 # PostgreSQL Database configuration
@@ -44,6 +44,9 @@ def log_sync_operation(
     log_message: Optional[str] = None
 ):
     """Log a sync operation to the database"""
+    # Ensure table exists before attempting to insert
+    create_sync_log_table()
+    
     connection = get_db_connection()
     try:
         with connection.cursor() as cursor:
@@ -53,7 +56,7 @@ def log_sync_operation(
                 VALUES (%s, %s, %s, %s, %s)
             """, (
                 file_id,
-                datetime.now(datetime.timezone.utc),
+                datetime.now(timezone.utc),
                 success,
                 status_code,
                 log_message
@@ -62,8 +65,5 @@ def log_sync_operation(
     finally:
         connection.close()
 
-# Ensure table exists when module is imported
-try:
-    create_sync_log_table()
-except Exception as e:
-    print(f"Warning: Could not create sync logs table: {e}")
+# Remove the automatic table creation on import since we'll do it before each operation
+# This prevents silent failures during import
