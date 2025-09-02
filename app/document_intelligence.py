@@ -52,11 +52,9 @@ def analyze_document_with_retry(client, document_bytes):
     return poller.result()
 
 
-def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: str, id_mapping: Dict[str, Any]) -> bool:
+def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: str, id_mapping: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Orchestrates the analysis of PDF bytes using Document Intelligence,
-    restructuring the output, generating embeddings, optionally saving to PostgreSQL,
-    and uploading to Azure AI Search. Updates the id_mapping upon success.
+    Analyzes PDF bytes using Document Intelligence and returns the raw result.
 
     Args:
         pdf_bytes (bytes): The content of the PDF file.
@@ -65,14 +63,14 @@ def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: st
         id_mapping (Dict[str, Any]): The dictionary tracking processed documents.
 
     Returns:
-        bool: True if processing and upload were successful, False otherwise.
+        Dict[str, Any]: The raw Document Intelligence output if successful, None otherwise.
     """
-    logger.info(f"Starting analysis and processing for '{original_file_name}' (SharePoint ID: {sp_id}).")
+    logger.info(f"Starting analysis for '{original_file_name}' (SharePoint ID: {sp_id}).")
 
     di_client = _get_document_intelligence_client()
     if not di_client:
         logger.error(f"Document Intelligence client not available for '{original_file_name}'. Skipping.")
-        return False
+        return None
 
     try:
         # Step 1: Analyze the document using Document Intelligence
@@ -82,12 +80,11 @@ def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: st
         # Check if any content was extracted.
         if not (di_output_result.paragraphs or di_output_result.tables):
             logger.warning(f"Document Intelligence extraction returned no valid paragraphs or tables for '{original_file_name}'. Skipping.")
-            return False
+            return None
 
         logger.info(f"Successfully analyzed document '{original_file_name}'.")
         
         # Convert SDK model output to a dictionary for easier consumption by restructuring.py
-       
         di_output_result_dict = {
             "paragraphs": [],
             "tables": [],
@@ -171,21 +168,12 @@ def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: st
                 }
                 di_output_result_dict["pages"].append(page_dict)
         
-        # Step 2: Restructure the data to the desired format
-        restructured_data = restructure_document_to_desired_format(di_output_result_dict, original_file_name, sp_id)
-        if not restructured_data or not restructured_data.get('content_sections'):
-            logger.warning(f"No content sections extracted after restructuring for '{original_file_name}'. Skipping.")
-            return False
-
-
-            return True
-        else:
-            logger.error(f"Failed to upload documents for '{original_file_name}'.")
-            return False
+        # Return the raw DI output for further processing in function_app.py
+        return di_output_result_dict
 
     except HttpResponseError as e:
         logger.error(f"Azure Document Intelligence API error for '{original_file_name}': {e}", exc_info=True)
-        return False
+        return None
     except Exception as e:
         logger.error(f"An unexpected error occurred during processing of '{original_file_name}': {e}", exc_info=True)
-        return False
+        return None
