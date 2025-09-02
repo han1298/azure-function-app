@@ -8,11 +8,8 @@ import logging
 import time
 import gc
 from datetime import datetime, timezone
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from azure.core.exceptions import HttpResponseError, ServiceRequestError
-from azure.core.exceptions import ServiceRequestError, ServiceResponseError
 
-# Load local.settings.json if running locally
+# Load local.settings.json if running locally - DO THIS FIRST
 settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
 if os.path.exists(settings_path):
     with open(settings_path, 'r') as f:
@@ -27,13 +24,17 @@ if os.path.exists(settings_path):
         except Exception as e:
             logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
 
-# Ensure local app/ folder is in sys.path
+# Ensure local app/ folder is in sys.path - DO THIS BEFORE ANY LOCAL IMPORTS
 current_dir = os.path.dirname(os.path.abspath(__file__))
 app_dir = os.path.join(current_dir, 'app')
 if app_dir not in sys.path:
     sys.path.insert(0, app_dir)
 
-# Internal imports
+# Now import other dependencies
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from azure.core.exceptions import HttpResponseError, ServiceRequestError, ServiceResponseError
+
+# Internal imports (these should work now that app_dir is in sys.path)
 from app.config import Config
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
 from app.document_intelligence import analyze_pdf_and_extract
@@ -261,15 +262,16 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
 
             # Step 10b: Call the new, dedicated function for extraction
             log_memory_usage("before_di")
-            raw_di_result = analyze_pdf_and_extract(pdf_bytes)
+            raw_di_result = analyze_pdf_and_extract(pdf_bytes, name, sp_id, id_mapping)
             cleanup_memory()
             log_memory_usage("after_di")
             
-            if not raw_di_result:
-                logger.error(f"Document intelligence extraction returned no result for '{name}'. Skipping.")
+            # **FIX: Check if DI result is valid before proceeding**
+            if not raw_di_result or not isinstance(raw_di_result, dict):
+                logger.error(f"Document intelligence extraction returned no valid result for '{name}'. Skipping processing steps.")
                 failed_processing_step_count += 1
                 failed_processing_step_names.append(name)
-                log_sync_operation(sp_id, False, 500, f"Document intelligence extraction failed: {name}")
+                log_sync_operation(sp_id, False, 500, f"Document intelligence extraction failed or returned an invalid type.")
                 continue
 
             # Step 10c: Save raw DI output to Silver container

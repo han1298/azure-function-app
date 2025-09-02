@@ -43,13 +43,10 @@ def create_sync_log_table():
         logger.info("Successfully created sharepoint_sync_logs table")
         return True
     except Exception as e:
-        logger.error(f"Could not create sync logs table: {e}")
+        logger.error(f"Failed to create sharepoint_sync_logs table: {e}")
         if connection:
             connection.rollback()
         return False
-    finally:
-        if connection and not connection.closed:
-            connection.close()
 
 def log_sync_operation(
     file_id: str,
@@ -94,4 +91,4 @@ try:
     else:
         logger.info("PostgreSQL is disabled. Skipping sync log table creation.")
 except Exception as e:
-    logger.error(f"Warning: Could not create sync logs table: {e}")
+    logger.error(f"An error occurred during initial check for sync log table creation: {e}")

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_exception_type
 from app.config import Config
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,121 +34,175 @@ def get_pg_connection():
             raise
     return _pg_conn
 
+
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=10),
-       retry=retry_if_exception_type(psycopg2.OperationalError),
-       before_sleep=lambda retry_state: logger.warning(f"Retrying PG operation: {retry_state.outcome.exception()}"))
-def execute_sql(sql: str, params: Optional[tuple] = None, fetch_one: bool = False) -> List[Dict[str, Any]]:
-    """Executes a SQL query and returns the results."""
+       retry=retry_if_exception_type(psycopg2.OperationalError))
+def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool = False, fetch_all: bool = False) -> Optional[List[Dict[str, Any]]]:
+    """
+    Executes a SQL query with optional parameters and fetches results if requested.
+    Returns a list of dictionaries for fetched data.
+    """
     conn = None
     try:
         conn = get_pg_connection()
         if not conn:
-            return []
-        
+            logger.error("Skipping SQL execution - no database connection available.")
+            return None
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            cur.execute(sql, params)
+            cur.execute(sql_query, params)
             if fetch_one:
                 row = cur.fetchone()
-                return [dict(row)] if row else []
-            else:
+                return [dict(row)] if row else None
+            if fetch_all:
                 rows = cur.fetchall()
                 return [dict(row) for row in rows]
+            return None
     except Exception as e:
-        logger.error(f"Failed to execute SQL query: {e}", exc_info=True)
+        logger.error(f"Failed to execute SQL: {sql_query} with error: {e}", exc_info=True)
+        if conn:
+            conn.rollback()
         raise
     finally:
         if conn and not conn.closed:
             conn.close()
 
-def create_tables():
-    """Creates all necessary tables in PostgreSQL if they don't exist."""
+
+def enable_pgvector_extension():
+    """Enables the pgvector extension in the database."""
     conn = None
     try:
         conn = get_pg_connection()
         if not conn:
-            return False
+            logger.error("Cannot enable pgvector extension - no database connection.")
+            return
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+        conn.commit()
+        logger.info("✅ Successfully ensured pgvector extension is enabled.")
+    except psycopg2.errors.InsufficientPrivilege as e:
+        logger.error(f"Failed to enable pgvector extension due to insufficient privileges: {e}. You may need to run 'CREATE EXTENSION vector;' with a superuser role manually.", exc_info=True)
+        if conn:
+            conn.rollback()
+    except Exception as e:
+        logger.error(f"Failed to enable pgvector extension: {e}", exc_info=True)
+        if conn:
+            conn.rollback()
+
+
+def create_tables():
+    """Create the necessary tables if they do not exist."""
+    conn = None
+    try:
+        enable_pgvector_extension()
+        
+        conn = get_pg_connection()
+        if not conn:
+            logger.error("Cannot create PostgreSQL tables - no database connection.")
+            return
         
         with conn.cursor() as cur:
-            # Table to store document metadata
+            # Table for documents
             create_documents_table_sql = f"""
-                CREATE TABLE IF NOT EXISTS {Config.POSTGRES_DOCUMENTS_TABLE} (
-                    sp_id VARCHAR(255) PRIMARY KEY,
-                    file_name TEXT,
-                    last_modified TIMESTAMP WITH TIME ZONE,
-                    ingestion_date TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                    document_vector JSONB,
-                    vector_embedding_model TEXT
-                );
+            CREATE TABLE IF NOT EXISTS {Config.POSTGRES_DOCUMENTS_TABLE} (
+                sp_id VARCHAR(255) PRIMARY KEY,
+                name TEXT NOT NULL,
+                last_modified TIMESTAMP WITH TIME ZONE NOT NULL,
+                indexed_sections_count INTEGER
+            );
             """
             cur.execute(create_documents_table_sql)
-
-            # Table to store document sections (chunks) with vectors
+            
+            # Table for document sections and embeddings
             create_sections_table_sql = f"""
-                CREATE TABLE IF NOT EXISTS {Config.POSTGRES_SECTIONS_TABLE} (
-                    id TEXT PRIMARY KEY,
-                    document_sp_id VARCHAR(255) REFERENCES {Config.POSTGRES_DOCUMENTS_TABLE} (sp_id) ON DELETE CASCADE,
-                    title TEXT,
-                    content TEXT,
-                    page_number INT,
-                    chunk_id INT,
-                    vector_embedding_model TEXT,
-                    vector_embedding_dimension INT,
-                    content_vector vector
-                );
+            CREATE TABLE IF NOT EXISTS {Config.POSTGRES_SECTIONS_TABLE} (
+                id VARCHAR(255) PRIMARY KEY,
+                document_sp_id VARCHAR(255) REFERENCES {Config.POSTGRES_DOCUMENTS_TABLE}(sp_id) ON DELETE CASCADE,
+                content TEXT NOT NULL,
+                content_vector vector,
+                document_id TEXT,
+                slide_number INTEGER,
+                section_title TEXT,
+                tables TEXT,
+                last_modified TIMESTAMP WITH TIME ZONE
+            );
             """
             cur.execute(create_sections_table_sql)
-
-            # Table to log sync runs
-            create_sync_logs_table_sql = """
-                CREATE TABLE IF NOT EXISTS sync_logs (
-                    id SERIAL PRIMARY KEY,
-                    run_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                    summary JSONB
-                );
+            
+            # Create HNSW index for vector search
+            create_index_sql = f"""
+            CREATE INDEX IF NOT EXISTS {Config.POSTGRES_VECTOR_INDEX_NAME} 
+            ON {Config.POSTGRES_SECTIONS_TABLE} 
+            USING hnsw(content_vector vector_l2_ops);
             """
-            cur.execute(create_sync_logs_table_sql)
-
-            conn.commit()
-            logger.info("Successfully created all necessary PostgreSQL tables.")
-            return True
+            cur.execute(create_index_sql)
+            
+        conn.commit()
+        logger.info(f"✅ Successfully created PostgreSQL tables: {Config.POSTGRES_DOCUMENTS_TABLE} and {Config.POSTGRES_SECTIONS_TABLE}.")
+        
     except Exception as e:
         logger.error(f"Could not create PostgreSQL tables: {e}", exc_info=True)
         if conn:
             conn.rollback()
-        return False
-        
-def log_sync_summary(summary: Dict[str, Any]):
-    """Logs the delta sync summary to the sync_logs table."""
+        raise
+
+
+def insert_sections(sections: List[Dict[str, Any]]):
+    """Inserts a list of document sections into the PostgreSQL database."""
     conn = None
     try:
         conn = get_pg_connection()
         if not conn:
+            logger.error("Skipping section insertion - no database connection available.")
             return
-            
-        insert_sql = "INSERT INTO sync_logs (summary) VALUES (%s);"
+        
         with conn.cursor() as cur:
-            cur.execute(insert_sql, (json.dumps(summary),))
+            for section in sections:
+                insert_sql = f"""
+                INSERT INTO {Config.POSTGRES_SECTIONS_TABLE} (
+                    id, document_sp_id, content, content_vector, document_id, slide_number, section_title, tables, last_modified
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    content_vector = EXCLUDED.content_vector,
+                    document_id = EXCLUDED.document_id,
+                    slide_number = EXCLUDED.slide_number,
+                    section_title = EXCLUDED.section_title,
+                    tables = EXCLUDED.tables,
+                    last_modified = EXCLUDED.last_modified;
+                """
+                cur.execute(insert_sql, (
+                    section.get("id"),
+                    section.get("sp_id"),
+                    section.get("content"),
+                    section.get("content_vector"),
+                    section.get("document_id"),
+                    section.get("slide_number"),
+                    section.get("section_title"),
+                    section.get("tables"),
+                    section.get("last_modified")
+                ))
             conn.commit()
-            logger.info("Successfully logged sync summary to PostgreSQL.")
+            logger.info(f"Successfully inserted/updated {len(sections)} sections in PostgreSQL.")
     except Exception as e:
-        logger.error(f"Failed to log sync summary to PostgreSQL: {e}", exc_info=True)
+        logger.error(f"Failed to insert sections into PostgreSQL: {e}", exc_info=True)
         if conn:
             conn.rollback()
+        raise
+
 
 def delete_document_from_postgres(sp_id: str) -> bool:
-    """Deletes a document and its sections from PostgreSQL."""
+    """Deletes a document and its sections from PostgreSQL by SharePoint ID."""
     conn = None
     try:
         conn = get_pg_connection()
         if not conn:
+            logger.error("Skipping deletion - no database connection available.")
             return False
         
         with conn.cursor() as cur:
-            # Delete sections first to satisfy foreign key constraints
             delete_sections_sql = f"DELETE FROM {Config.POSTGRES_SECTIONS_TABLE} WHERE document_sp_id = %s;"
             cur.execute(delete_sections_sql, (sp_id,))
             
-            # Now delete the document itself
             delete_doc_sql = f"DELETE FROM {Config.POSTGRES_DOCUMENTS_TABLE} WHERE sp_id = %s;"
             cur.execute(delete_doc_sql, (sp_id,))
             
@@ -160,6 +215,7 @@ def delete_document_from_postgres(sp_id: str) -> bool:
             conn.rollback()
         raise
 
+
 def get_document_section_count_from_postgres(sp_id: str) -> int:
     """Retrieves the count of sections for a given document from PostgreSQL."""
     try:
@@ -169,11 +225,13 @@ def get_document_section_count_from_postgres(sp_id: str) -> int:
     except Exception as e:
         logger.error(f"Failed to get section count for document {sp_id} from PostgreSQL: {e}", exc_info=True)
         return 0
-
+    
 def close_pg_connection():
-    """Closes the global PostgreSQL connection."""
+    """Closes the global PostgreSQL connection if it's open."""
     global _pg_conn
     if _pg_conn and not _pg_conn.closed:
-        _pg_conn.close()
-        logger.info("PostgreSQL connection closed.")
-    _pg_conn = None
+        try:
+            _pg_conn.close()
+            logger.info("PostgreSQL connection closed.")
+        except Exception as e:
+            logger.error(f"Failed to close PostgreSQL connection: {e}", exc_info=True)

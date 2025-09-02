@@ -104,7 +104,7 @@ def validate_indexing(
                 search_results = search_client.search(
                     search_text="*", 
                     filter=combined_filter, 
-                    select=["id", "content", "tables_content", "slide_number", "section_title"]
+                    select=["id", "content", "tables", "slide_number", "section_title"]
                 )
                 documents_for_file = list(search_results)
                 
@@ -143,10 +143,16 @@ def validate_indexing(
                 if doc_section.get("content") and doc_section["content"].strip():
                     indexed_text_sections_for_file += 1
                 
-                # CORRECTED: Check for the 'tables_content' field and ensure it's a non-empty list
-                tables_data = doc_section.get("tables_content")
-                if tables_data and isinstance(tables_data, list) and len(tables_data) > 0:
-                    indexed_tables_for_file += 1
+                # CORRECTED: Check for the 'tables' field and ensure it's a non-empty string
+                tables_data = doc_section.get("tables")
+                if tables_data and isinstance(tables_data, str) and tables_data.strip():
+                    try:
+                        tables_list = json.loads(tables_data)
+                        if isinstance(tables_list, list) and len(tables_list) > 0:
+                            indexed_tables_for_file += 1
+                    except json.JSONDecodeError:
+                        logger.warning(f"Failed to decode tables JSON for document '{doc_section.get('id')}'.")
+
 
             validation_summary["total_indexed_tables_overall"] += indexed_tables_for_file
             validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections_for_file
