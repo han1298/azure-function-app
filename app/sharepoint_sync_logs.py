@@ -1,33 +1,49 @@
-import logging
 import os
+import logging
+import psycopg2
 from datetime import datetime, timezone
 from typing import Optional
-from app.config import Config
-from app.postgres_db import get_pg_connection
 
 logger = logging.getLogger(__name__)
 
+try:
+    from app.config import Config
+    from app.postgres_db import get_pg_connection as app_pg_connection
+except ImportError:
+    Config = None
+    app_pg_connection = None
+
+# PostgreSQL Database configuration (env var fallback)
+PG_HOST = os.getenv("PG_HOST")
+PG_DB_NAME = os.getenv("PG_DB_NAME")
+PG_USER = os.getenv("PG_USER")
+PG_PASSWORD = os.getenv("PG_PASSWORD")
+
+
 def get_db_connection():
-    """Create and return a database connection using the centralized config"""
+    """Create and return a database connection"""
     try:
-        if not Config.POSTGRES_ENABLED:
-            logger.warning("PostgreSQL is disabled via configuration. Cannot create connection.")
-            return None
-            
-        return get_pg_connection()
+        if Config and getattr(Config, "POSTGRES_ENABLED", False) and app_pg_connection:
+            return app_pg_connection()
+        return psycopg2.connect(
+            host=PG_HOST,
+            database=PG_DB_NAME,
+            user=PG_USER,
+            password=PG_PASSWORD,
+        )
     except Exception as e:
         logger.error(f"Failed to create database connection: {e}")
         return None
 
+
 def create_sync_log_table():
-    """Create the SharePoint_sync_logs table if it doesn't exist"""
-    connection = None
+    """Create the sharepoint_sync_logs table if it doesn't exist"""
+    connection = get_db_connection()
+    if not connection:
+        logger.error("Cannot create sync log table - no database connection")
+        return False
+
     try:
-        connection = get_db_connection()
-        if not connection:
-            logger.error("Cannot create sync log table - no database connection")
-            return False
-            
         with connection.cursor() as cursor:
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS sharepoint_sync_logs (
@@ -40,16 +56,14 @@ def create_sync_log_table():
                 )
             """)
         connection.commit()
-        logger.info("Successfully created sharepoint_sync_logs table")
         return True
     except Exception as e:
         logger.error(f"Could not create sync logs table: {e}")
-        if connection:
-            connection.rollback()
+        connection.rollback()
         return False
     finally:
-        if connection and not connection.closed:
-            connection.close()
+        connection.close()
+
 
 def log_sync_operation(
     file_id: str,
@@ -58,16 +72,19 @@ def log_sync_operation(
     log_message: Optional[str] = None
 ):
     """Log a sync operation to the database"""
-    connection = None
+    if not create_sync_log_table():
+        logger.error("Skipping sync log operation - failed to ensure table exists")
+        return
+
+    connection = get_db_connection()
+    if not connection:
+        logger.error("Cannot log sync operation - no database connection")
+        return
+
     try:
-        connection = get_db_connection()
-        if not connection:
-            logger.error("Cannot log sync operation - no database connection")
-            return
-            
         with connection.cursor() as cursor:
             cursor.execute("""
-                INSERT INTO sharepoint_sync_logs 
+                INSERT INTO sharepoint_sync_logs
                 (file_id, created_at, success, status_code, log_message)
                 VALUES (%s, %s, %s, %s, %s)
             """, (
@@ -78,20 +95,8 @@ def log_sync_operation(
                 log_message
             ))
         connection.commit()
-        logger.info(f"Successfully logged sync operation for file ID: {file_id}")
     except Exception as e:
         logger.error(f"Failed to log sync operation for file ID {file_id}: {e}")
-        if connection:
-            connection.rollback()
+        connection.rollback()
     finally:
-        if connection and not connection.closed:
-            connection.close()
-
-# Ensure table exists when module is imported
-try:
-    if Config.POSTGRES_ENABLED:
-        create_sync_log_table()
-    else:
-        logger.info("PostgreSQL is disabled. Skipping sync log table creation.")
-except Exception as e:
-    logger.error(f"Warning: Could not create sync logs table: {e}")
+        connection.close()
