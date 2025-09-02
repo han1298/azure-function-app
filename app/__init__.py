@@ -3,8 +3,7 @@ import json
 import os
 from openai import AzureOpenAI
 from app.config import Config
-from app.embedding import generate_embeddings_for_restructured_document as add_embeddings_to_restructured_data # Corrected import
-
+from app.embedding import generate_embeddings_for_restructured_document as add_embeddings_to_restructured_data 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 

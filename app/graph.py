@@ -2,6 +2,7 @@ import os
 import requests
 import json
 import logging
+import time
 from typing import Optional, Any, List, Dict 
 from msal import ConfidentialClientApplication
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
@@ -63,7 +64,7 @@ def get_sharepoint_site_id(graph_token: str) -> Optional[str]:
             logger.error("Site ID not found in the response from Graph API.")
             return None
     except requests.exceptions.HTTPError as http_err:
-        logger.error(f"HTTP error occurred while getting site ID: {http_err.response.status_code} - {http_err.response.text}", exc_info=True)
+        logger.error(f"HTTP error occurred while getting site ID: {http_err.response.statuscode} - {http_err.response.text}", exc_info=True)
     except Exception as e:
         logger.error(f"An unexpected error occurred while getting site ID: {e}", exc_info=True)
     return None
@@ -112,6 +113,7 @@ def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List
     except requests.exceptions.RequestException as e:
         logger.error(f"Error fetching delta changes from '{delta_url}': {e}", exc_info=True)
         return [], [], None, None 
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
@@ -119,32 +121,70 @@ def get_delta_changes_for_folder(delta_url: str, graph_token: str) -> tuple[List
 )
 def download_item_as_pdf_bytes(site_id: str, item_id: str, graph_token: str) -> Optional[bytes]:
     """
-    Downloads a SharePoint drive item's content as a PDF.
-
-    Args:
-        site_id (str): The SharePoint site ID.
-        item_id (str): The ID of the drive item (file) to download.
-        graph_token (str): The access token for Microsoft Graph API.
-
-    Returns:
-        bytes: The content of the file as PDF bytes, or None if download fails.
-
-    Raises:
-        requests.exceptions.RequestException: If the download fails after retries.
+    Downloads a SharePoint drive item's content as a PDF with improved error handling and memory management.
     """
+    import tempfile
+    import os
+    
     url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drive/items/{item_id}/content?format=pdf"
     headers = {"Authorization": f"Bearer {graph_token}"}
+    
     try:
-        timeout = getattr(Config, 'HTTP_TIMEOUT', 300)
-        logger.debug(f"Downloading PDF from {url} with timeout {timeout}s")
-        resp = requests.get(url, headers=headers, stream=True, timeout=timeout)
-        resp.raise_for_status()
+        logger.info(f"Downloading PDF from SharePoint (ID: {item_id}) with timeout 300s")
         
-        content = b""
-        for chunk in resp.iter_content(chunk_size=8192):
-            content += chunk
-        logger.info(f"Successfully downloaded PDF (size: {len(content)} bytes).")
-        return content
+        # Use a session for better connection management
+        with requests.Session() as session:
+            session.headers.update(headers)
+            
+            # First, get the file size to monitor progress
+            head_response = session.head(url, timeout=30)
+            file_size = int(head_response.headers.get('Content-Length', 0))
+            logger.info(f"File size: {file_size / 1024 / 1024:.2f} MB")
+            
+            # Create temporary file for download
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as temp_file:
+                temp_path = temp_file.name
+            
+            try:
+                # Download with streaming directly to file
+                with session.get(url, stream=True, timeout=300) as response:
+                    response.raise_for_status()
+                    
+                    # Download to temporary file
+                    with open(temp_path, 'wb') as f:
+                        chunk_size = 8192
+                        total_downloaded = 0
+                        
+                        for chunk in response.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                f.write(chunk)
+                                total_downloaded += len(chunk)
+                                
+                                # Log progress every 1MB
+                                if total_downloaded % (1024 * 1024) == 0:
+                                    progress = (total_downloaded / file_size * 100) if file_size > 0 else 0
+                                    logger.info(f"Download progress: {progress:.1f}% ({total_downloaded}/{file_size} bytes)")
+                
+                # Read the file back into memory
+                with open(temp_path, 'rb') as f:
+                    content = f.read()
+                
+                logger.info(f"✅ Successfully downloaded PDF (size: {len(content)} bytes).")
+                return content
+                
+            finally:
+                # Clean up temporary file
+                try:
+                    os.unlink(temp_path)
+                except:
+                    pass
+                    
+    except requests.exceptions.Timeout:
+        logger.error(f"Timeout while downloading file {item_id}. The request took longer than 300 seconds.")
+        return None
     except requests.exceptions.RequestException as e:
-        logger.error(f"An error occurred while downloading file {item_id}: {e}", exc_info=True)
-        return None 
+        logger.error(f"Request error while downloading file {item_id}: {e}")
+        return None
+    except Exception as e:
+        logger.error(f"Unexpected error during download of file {item_id}: {e}", exc_info=True)
+        return None

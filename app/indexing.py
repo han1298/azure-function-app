@@ -2,6 +2,7 @@ import json
 import os
 import logging
 import time
+import re
 from typing import List, Dict, Any, Optional
 from azure.search.documents.indexes.models import (
   SearchIndex,
@@ -14,7 +15,6 @@ from azure.search.documents.indexes.models import (
   SearchFieldDataType
 )
 from azure.core.exceptions import ResourceNotFoundError
-from azure.cosmos import CosmosClient, exceptions 
 from dotenv import load_dotenv
 
 
@@ -61,8 +61,8 @@ def create_or_update_search_index() -> bool:
                         searchable=True, vector_search_dimensions=embedding_dimensions, vector_search_profile_name="my-vector-config"),
             SimpleField(name="last_modified", type=SearchFieldDataType.DateTimeOffset, filterable=True, sortable=True),
 
-            
-            SearchableField(name="tables", type=SearchFieldDataType.String, searchable=True, filterable=False, retrievable=True), 
+            # NEW: Use a Collection of strings to properly store table content
+            SearchableField(name="tables", type=SearchFieldDataType.Collection(SearchFieldDataType.String), searchable=True, filterable=False, retrievable=True),
             SimpleField(name="sp_id", type=SearchFieldDataType.String, filterable=True),
         ]
 
@@ -97,6 +97,20 @@ def create_or_update_search_index() -> bool:
         logger.error(f"Failed to create or update the search index: {e}", exc_info=True)
         return False
 
+def sanitize_key(key: str) -> str:
+    """
+    Sanitizes a string to be a valid Azure Search document key.
+    Replaces characters not in [a-zA-Z0-9_-=] with a single underscore.
+    """
+    if not key:
+        return ""
+    # Corrected regex: place the hyphen at the end of the character set to avoid range issues
+    sanitized = re.sub(r'[^a-zA-Z0-9_=-]+', '_', key)
+    # Remove leading/trailing underscores and multiple consecutive underscores
+    sanitized = sanitized.strip('_')
+    sanitized = re.sub(r'_{2,}', '_', sanitized)
+    return sanitized
+
 def upload_embedded_document_to_search(documents_to_upload: List[Dict[str, Any]]) -> bool:
     """
     Uploads a list of embedded documents to the Azure Search index.
@@ -119,21 +133,36 @@ def upload_embedded_document_to_search(documents_to_upload: List[Dict[str, Any]]
             logger.warning(f"Document missing 'document_id' before upload. Using doc 'id' as fallback if available.")
             flattened_doc['document_id'] = doc.get('document_id') or doc.get('id')
 
-       
-        if 'tables' in flattened_doc and flattened_doc['tables']:
-            flattened_doc['tables'] = json.dumps(flattened_doc['tables'])
+        # Sanitize the document ID before use
+        if 'id' in flattened_doc:
+            flattened_doc['id'] = sanitize_key(flattened_doc['id'])
+        
+        # MODIFIED: Correctly flatten the table data
+        # 'restructuring.py' now provides a list of lists. We need to flatten it
+        # into a list of strings for the 'tables' field.
+        if 'tables' in flattened_doc and isinstance(flattened_doc['tables'], list) and flattened_doc['tables']:
+            flattened_doc['tables'] = [" | ".join(row) for table_data in flattened_doc['tables'] for row in table_data]
         else:
-            flattened_doc['tables'] = None 
-
+            flattened_doc['tables'] = []
+            
         fields_to_remove = [
-            'hpl_skills', 'cultural_link', 'meaningful_connections',
+            'cultural_link', 'meaningful_connections',
             'date', 'learning_objective', 'outcomes',
             'criteria', 'vocabulary',
             'questions', 'challenge', 'challenge_prompt', 'challenge_answer', 'answers',
-            'summary', 'reflection_notes', 'file_name',
+            'summary', 'reflection_notes', 'file_name', 'hpl_skills',
+            'extracted_keywords', # This field should be removed as it's now part of 'content'
+            'tables_content',
         ]
         for field in fields_to_remove:
-            flattened_doc.pop(field, None) 
+            # MODIFIED: Flatten list values to strings before removal check
+            value = flattened_doc.get(field, None)
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                flattened_doc[field] = " ".join(value)
+            
+            # NOTE: We keep the field and its string content here, so we no longer need the pop.
+            # The content field is built from these sections.
+
         flattened_documents.append(flattened_doc)
 
         logger.debug(f"Attempting to upload document: {json.dumps(flattened_doc, indent=2)}")

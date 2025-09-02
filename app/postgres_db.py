@@ -15,6 +15,10 @@ _pg_conn = None
 def get_pg_connection():
     """Establishes and returns a PostgreSQL connection."""
     global _pg_conn
+    if not Config.POSTGRES_ENABLED:
+        logger.info("PostgreSQL is disabled via configuration. Skipping connection.")
+        return None
+
     if _pg_conn is None or _pg_conn.closed:
         if not Config.POSTGRES_CONNECTION_STRING:
             logger.error("POSTGRES_CONNECTION_STRING is not configured.")
@@ -22,6 +26,7 @@ def get_pg_connection():
         try:
             _pg_conn = psycopg2.connect(Config.POSTGRES_CONNECTION_STRING)
             _pg_conn.autocommit = True 
+            logger.info("Successfully connected to PostgreSQL.")
         except Exception as e:
             logger.error(f"Failed to connect to PostgreSQL: {e}", exc_info=True)
             _pg_conn = None 
@@ -31,188 +36,129 @@ def get_pg_connection():
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=10),
        retry=retry_if_exception_type(psycopg2.OperationalError),
        before_sleep=lambda retry_state: logger.warning(f"Retrying PG operation: {retry_state.outcome.exception()}"))
-def execute_sql(sql_query: str, params: Optional[tuple] = None, fetch_one: bool = False, fetch_all: bool = False) -> Optional[List[Dict[str, Any]]]:
-    """
-    Executes a SQL query with optional parameters and fetches results.
-    Includes retry logic for operational errors.
-    """
+def execute_sql(sql: str, params: Optional[tuple] = None, fetch_one: bool = False) -> List[Dict[str, Any]]:
+    """Executes a SQL query and returns the results."""
     conn = None
     try:
-        conn = get_pg_connection() 
+        conn = get_pg_connection()
+        if not conn:
+            return []
+        
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            cur.execute(sql_query, params)
+            cur.execute(sql, params)
             if fetch_one:
                 row = cur.fetchone()
                 return [dict(row)] if row else []
-            elif fetch_all:
+            else:
                 rows = cur.fetchall()
-                return [dict(row) for row in rows] if rows else []
-            return None 
-    except psycopg2.OperationalError as e:
-        logger.error(f"PostgreSQL operational error, connection might be lost: {e}", exc_info=True)
-        global _pg_conn 
-        if _pg_conn:
-            _pg_conn.close() 
-        _pg_conn = None 
-        raise 
+                return [dict(row) for row in rows]
     except Exception as e:
-        logger.error(f"Error executing SQL query: {sql_query} with params {params}: {e}", exc_info=True)
-        if conn and not conn.autocommit: 
-            conn.rollback() 
+        logger.error(f"Failed to execute SQL query: {e}", exc_info=True)
         raise
+    finally:
+        if conn and not conn.closed:
+            conn.close()
 
 def create_tables():
-    """Creates documents and document_sections tables if they don't exist."""
-    docs_table_sql = f"""
-    CREATE TABLE IF NOT EXISTS {Config.POSTGRES_DOCUMENTS_TABLE} (
-        sp_id TEXT PRIMARY KEY,
-        file_name TEXT NOT NULL,
-        last_modified TIMESTAMP WITH TIME ZONE
-    );
-    """
-    sections_table_sql = f"""
-    CREATE TABLE IF NOT EXISTS {Config.POSTGRES_SECTIONS_TABLE} (
-        id TEXT PRIMARY KEY,
-        document_sp_id TEXT NOT NULL REFERENCES {Config.POSTGRES_DOCUMENTS_TABLE}(sp_id) ON DELETE CASCADE,
-        slide_number INTEGER,
-        section_title TEXT,
-        content TEXT,
-        content_vector TEXT, -- Stored as text (JSON string of floats)
-        tables JSONB,
-        hpl_skills JSONB,
-        cultural_link TEXT,
-        sanaat_values TEXT, -- New field, assuming text or adjust type if needed
-        meaningful_connections TEXT,
-        date TEXT,
-        learning_objective TEXT,
-        outcomes JSONB,
-        criteria JSONB,
-        vocabulary JSONB,
-        questions JSONB,
-        challenge JSONB,
-        answers JSONB,
-        summary TEXT,
-        reflection_notes TEXT,
-        last_modified_section TIMESTAMP WITH TIME ZONE
-    );
-    """
-    try:
-        execute_sql(docs_table_sql)
-        execute_sql(sections_table_sql)
-        logger.info("PostgreSQL tables checked/created successfully.")
-    except Exception as e:
-        logger.error(f"Failed to create PostgreSQL tables: {e}", exc_info=True)
-        raise
-
-def save_restructured_document_to_postgres(doc_data: Dict[str, Any]) -> bool:
-    """
-    Saves a restructured document (and its sections) to PostgreSQL.
-    Performs UPSERT (UPDATE or INSERT) for both documents and sections.
-    """
-    sp_id = doc_data.get("sp_id")
-    file_name = doc_data.get("file_name")
-    content_sections = doc_data.get("content_sections", [])
-
-    if not sp_id or not file_name:
-        logger.error(f"Document missing essential fields (sp_id or file_name) for PostgreSQL save. Data: {doc_data}")
-        return False
-
+    """Creates all necessary tables in PostgreSQL if they don't exist."""
     conn = None
     try:
         conn = get_pg_connection()
-        with conn.cursor() as cur: 
-           
-            doc_upsert_sql = f"""
-            INSERT INTO {Config.POSTGRES_DOCUMENTS_TABLE} (sp_id, file_name, last_modified)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (sp_id) DO UPDATE
-            SET file_name = EXCLUDED.file_name,
-                last_modified = EXCLUDED.last_modified;
-            """
-            cur.execute(doc_upsert_sql, (sp_id, file_name, datetime.now(timezone.utc)))
-            logger.debug(f"Upserted document {sp_id} into {Config.POSTGRES_DOCUMENTS_TABLE}.")
-
-            delete_sections_sql = f"DELETE FROM {Config.POSTGRES_SECTIONS_TABLE} WHERE document_sp_id = %s;"
-            cur.execute(delete_sections_sql, (sp_id,))
-            logger.debug(f"Deleted existing sections for document {sp_id} from {Config.POSTGRES_SECTIONS_TABLE}.")
-
-            for section in content_sections:
-                section_id = section.get("id")
-                if not section_id:
-                    logger.warning(f"Skipping section without ID for document {sp_id}: {section}")
-                    continue
-
-                section_insert_sql = f"""
-                INSERT INTO {Config.POSTGRES_SECTIONS_TABLE} (
-                    id, document_sp_id, slide_number, section_title, content, content_vector,
-                    tables, hpl_skills, cultural_link, sanaat_values, meaningful_connections, date,
-                    learning_objective, outcomes, criteria, vocabulary, questions, challenge, answers,
-                    summary, reflection_notes, last_modified_section
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+        if not conn:
+            return False
+        
+        with conn.cursor() as cur:
+            # Table to store document metadata
+            create_documents_table_sql = f"""
+                CREATE TABLE IF NOT EXISTS {Config.POSTGRES_DOCUMENTS_TABLE} (
+                    sp_id VARCHAR(255) PRIMARY KEY,
+                    file_name TEXT,
+                    last_modified TIMESTAMP WITH TIME ZONE,
+                    ingestion_date TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    document_vector JSONB,
+                    vector_embedding_model TEXT
                 );
-                """
-                tables_json = json.dumps(section.get("tables")) if section.get("tables") is not None else None
-                hpl_skills_json = json.dumps(section.get("hpl_skills")) if section.get("hpl_skills") is not None else None
-                outcomes_json = json.dumps(section.get("outcomes")) if section.get("outcomes") is not None else None
-                criteria_json = json.dumps(section.get("criteria")) if section.get("criteria") is not None else None
-                vocabulary_json = json.dumps(section.get("vocabulary")) if section.get("vocabulary") is not None else None
-                questions_json = json.dumps(section.get("questions")) if section.get("questions") is not None else None
-                challenge_data = section.get("challenge")
-                challenge_json = json.dumps(challenge_data) if challenge_data is not None and isinstance(challenge_data, (dict, list)) else None
-                answers_json = json.dumps(section.get("answers")) if section.get("answers") is not None else None
-                
-                content_vector_json = json.dumps(section.get("content_vector")) if section.get("content_vector") is not None else None
+            """
+            cur.execute(create_documents_table_sql)
 
-                cur.execute(section_insert_sql, (
-                    section_id,
-                    sp_id,
-                    section.get("slide_number"),
-                    section.get("section_title"),
-                    section.get("content"),
-                    content_vector_json,
-                    tables_json,
-                    hpl_skills_json, 
-                    section.get("cultural_link"),
-                    section.get("sanaat_values"), 
-                    section.get("meaningful_connections"),
-                    section.get("date"),
-                    section.get("learning_objective"),
-                    outcomes_json,
-                    criteria_json,
-                    vocabulary_json,
-                    questions_json,
-                    challenge_json, 
-                    answers_json,
-                    section.get("summary"),
-                    section.get("reflection_notes"),
-                    datetime.now(timezone.utc)
-                ))
-            logger.info(f"Successfully saved {len(content_sections)} sections for document {sp_id} to PostgreSQL.")
-        conn.commit() 
-        return True
+            # Table to store document sections (chunks) with vectors
+            create_sections_table_sql = f"""
+                CREATE TABLE IF NOT EXISTS {Config.POSTGRES_SECTIONS_TABLE} (
+                    id TEXT PRIMARY KEY,
+                    document_sp_id VARCHAR(255) REFERENCES {Config.POSTGRES_DOCUMENTS_TABLE} (sp_id) ON DELETE CASCADE,
+                    title TEXT,
+                    content TEXT,
+                    page_number INT,
+                    chunk_id INT,
+                    vector_embedding_model TEXT,
+                    vector_embedding_dimension INT,
+                    content_vector vector
+                );
+            """
+            cur.execute(create_sections_table_sql)
+
+            # Table to log sync runs
+            create_sync_logs_table_sql = """
+                CREATE TABLE IF NOT EXISTS sync_logs (
+                    id SERIAL PRIMARY KEY,
+                    run_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    summary JSONB
+                );
+            """
+            cur.execute(create_sync_logs_table_sql)
+
+            conn.commit()
+            logger.info("Successfully created all necessary PostgreSQL tables.")
+            return True
     except Exception as e:
-        logger.error(f"Failed to save document {sp_id} and its sections to PostgreSQL: {e}", exc_info=True)
+        logger.error(f"Could not create PostgreSQL tables: {e}", exc_info=True)
         if conn:
             conn.rollback()
-        raise 
-
-def delete_document_from_postgres(sp_id: str) -> bool:
-    """Deletes a document and its associated sections from PostgreSQL."""
+        return False
+        
+def log_sync_summary(summary: Dict[str, Any]):
+    """Logs the delta sync summary to the sync_logs table."""
     conn = None
     try:
         conn = get_pg_connection()
+        if not conn:
+            return
+            
+        insert_sql = "INSERT INTO sync_logs (summary) VALUES (%s);"
         with conn.cursor() as cur:
-            delete_sql = f"DELETE FROM {Config.POSTGRES_DOCUMENTS_TABLE} WHERE sp_id = %s;"
-            cur.execute(delete_sql, (sp_id,))
-            logger.info(f"Successfully deleted document {sp_id} from PostgreSQL.")
+            cur.execute(insert_sql, (json.dumps(summary),))
+            conn.commit()
+            logger.info("Successfully logged sync summary to PostgreSQL.")
+    except Exception as e:
+        logger.error(f"Failed to log sync summary to PostgreSQL: {e}", exc_info=True)
+        if conn:
+            conn.rollback()
+
+def delete_document_from_postgres(sp_id: str) -> bool:
+    """Deletes a document and its sections from PostgreSQL."""
+    conn = None
+    try:
+        conn = get_pg_connection()
+        if not conn:
+            return False
+        
+        with conn.cursor() as cur:
+            # Delete sections first to satisfy foreign key constraints
+            delete_sections_sql = f"DELETE FROM {Config.POSTGRES_SECTIONS_TABLE} WHERE document_sp_id = %s;"
+            cur.execute(delete_sections_sql, (sp_id,))
+            
+            # Now delete the document itself
+            delete_doc_sql = f"DELETE FROM {Config.POSTGRES_DOCUMENTS_TABLE} WHERE sp_id = %s;"
+            cur.execute(delete_doc_sql, (sp_id,))
+            
+            logger.info(f"Successfully deleted document {sp_id} and its sections from PostgreSQL.")
         conn.commit()
         return True
     except Exception as e:
         logger.error(f"Failed to delete document {sp_id} from PostgreSQL: {e}", exc_info=True)
         if conn:
             conn.rollback()
-        raise 
+        raise
 
 def get_document_section_count_from_postgres(sp_id: str) -> int:
     """Retrieves the count of sections for a given document from PostgreSQL."""
@@ -228,8 +174,6 @@ def close_pg_connection():
     """Closes the global PostgreSQL connection."""
     global _pg_conn
     if _pg_conn and not _pg_conn.closed:
-        try:
-            _pg_conn.close()
-            logger.info("PostgreSQL connection closed.")
-        except Exception as e:
-            logger.error(f"Error closing PostgreSQL connection: {e}", exc_info=True)
+        _pg_conn.close()
+        logger.info("PostgreSQL connection closed.")
+    _pg_conn = None
