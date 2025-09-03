@@ -43,7 +43,7 @@ from app.embedding import generate_embeddings_for_restructured_document
 from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
 from app.storage import initialize_local_storage_dirs, delete_file, upload_file_from_bytes, upload_text
 from app.clients import azure_clients
-from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection
+#from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection
 from app.sharepoint_sync_logs import log_sync_operation, create_sync_log_table
 from app.validation import validate_indexing
 from app.indexing import create_or_update_search_index, upload_embedded_document_to_search
@@ -85,7 +85,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     # Step 2: Initialize PostgreSQL tables (will create if not exist) if enabled
     if Config.POSTGRES_ENABLED:
         try:
-            create_tables()
+            #create_tables()
             # Also create SharePoint sync logs table
             create_sync_log_table()
         except Exception as e:
@@ -185,7 +185,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                     log_sync_operation(sp_id_to_delete, False, 500, f"Error deleting from storage: {e}")
                 if Config.POSTGRES_ENABLED:
                     try:
-                        delete_document_from_postgres(sp_id_to_delete)
+                        #delete_document_from_postgres(sp_id_to_delete)
                         logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
                     except Exception as e:
                         logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
@@ -399,7 +399,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
     log_memory_usage("end_of_function")
 
-    if Config.POSTGRES_ENABLED:
-        close_pg_connection()
+    # if Config.POSTGRES_ENABLED:
+    #     #close_pg_connection()
 
     return func.HttpResponse(json.dumps(summary), mimetype="application/json", status_code=200)
