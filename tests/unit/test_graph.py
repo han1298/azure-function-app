@@ -1,7 +1,9 @@
 import pytest
+import importlib
 from unittest.mock import patch, MagicMock
 
 from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder
+import app.config
 from app.config import Config
 
 class TestGraph:
@@ -9,6 +11,10 @@ class TestGraph:
 
     def test_get_graph_token_success(self, mock_env_vars):
         """Test successful token acquisition"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        from app.config import Config as ReloadedConfig
+        
         mock_app = MagicMock()
         mock_app.acquire_token_for_client.return_value = {"access_token": "test-token"}
         
@@ -22,6 +28,9 @@ class TestGraph:
 
     def test_get_graph_token_failure(self, mock_env_vars):
         """Test token acquisition failure"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         mock_app = MagicMock()
         mock_app.acquire_token_for_client.return_value = {"error": "test-error", "error_description": "test-error-description"}
         
@@ -32,6 +41,9 @@ class TestGraph:
 
     def test_get_graph_token_exception(self, mock_env_vars):
         """Test exception handling during token acquisition"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         with patch('app.graph.ConfidentialClientApplication', side_effect=Exception("test-exception")):
             token = get_graph_token()
             
@@ -39,6 +51,9 @@ class TestGraph:
 
     def test_get_sharepoint_site_id_success(self, mock_env_vars):
         """Test successful site ID retrieval"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         mock_response = MagicMock()
         mock_response.json.return_value = {"id": "test-site-id"}
         

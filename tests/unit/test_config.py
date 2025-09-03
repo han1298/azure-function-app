@@ -1,5 +1,6 @@
 import os
 import pytest
+import importlib
 from unittest.mock import patch
 
 # Import the Config class after setting up the path in conftest.py
@@ -10,12 +11,17 @@ class TestConfig:
 
     def test_config_loads_environment_variables(self, mock_env_vars):
         """Test that Config correctly loads environment variables"""
+        # Reload the Config module to pick up the mocked environment variables
+        import app.config
+        importlib.reload(app.config)
+        from app.config import Config as ReloadedConfig
+        
         # Test a few key environment variables
-        assert Config.AZURE_STORAGE_CONNECTION_STRING == 'DefaultEndpointsProtocol=https;AccountName=test;AccountKey=test;EndpointSuffix=core.windows.net'
-        assert Config.SEARCH_ENDPOINT == 'https://test-search.search.windows.net'
-        assert Config.AZURE_OPENAI_ENDPOINT == 'https://test-openai.openai.azure.com/'
-        assert Config.DI_ENDPOINT == 'https://test-di.cognitiveservices.azure.com/'
-        assert Config.TENANT_ID == 'test-tenant-id'
+        assert ReloadedConfig.AZURE_STORAGE_CONNECTION_STRING == 'DefaultEndpointsProtocol=https;AccountName=test;AccountKey=test;EndpointSuffix=core.windows.net'
+        assert ReloadedConfig.SEARCH_ENDPOINT == 'https://test-search.search.windows.net'
+        assert ReloadedConfig.AZURE_OPENAI_ENDPOINT == 'https://test-openai.openai.azure.com/'
+        assert ReloadedConfig.DI_ENDPOINT == 'https://test-di.cognitiveservices.azure.com/'
+        assert ReloadedConfig.TENANT_ID == 'test-tenant-id'
 
     def test_config_default_values(self):
         """Test that Config provides default values for optional settings"""
@@ -40,8 +46,13 @@ class TestConfig:
 
     def test_validate_all_success(self, mock_env_vars):
         """Test that validate_all succeeds when all required variables are set"""
+        # Reload the Config module to pick up the mocked environment variables
+        import app.config
+        importlib.reload(app.config)
+        from app.config import Config as ReloadedConfig
+        
         # This should not raise an exception
-        Config.validate_all()
+        ReloadedConfig.validate_all()
 
     def test_validate_all_missing_vars(self):
         """Test that validate_all raises an exception when required variables are missing"""
@@ -52,6 +63,11 @@ class TestConfig:
 
     def test_validate_for_startup_alias(self, mock_env_vars):
         """Test that validate_for_startup is an alias for validate_all"""
+        # Reload the Config module to pick up the mocked environment variables
+        import app.config
+        importlib.reload(app.config)
+        from app.config import Config as ReloadedConfig
+        
         with patch('app.config.Config.validate_all') as mock_validate_all:
-            Config.validate_for_startup()
+            ReloadedConfig.validate_for_startup()
             mock_validate_all.assert_called_once()

@@ -1,5 +1,6 @@
 import os
 import pytest
+import importlib
 from unittest.mock import patch, MagicMock
 
 from app.storage import (
@@ -10,6 +11,7 @@ from app.storage import (
     upload_text,
     delete_file
 )
+import app.config
 from app.config import Config
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
@@ -18,6 +20,9 @@ class TestStorage:
 
     def test_get_blob_service_client_success(self, mock_env_vars):
         """Test successful blob service client initialization"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         mock_client = MagicMock()
         with patch('app.storage.BlobServiceClient.from_connection_string', return_value=mock_client):
             client = _get_blob_service_client()
@@ -34,6 +39,9 @@ class TestStorage:
 
     def test_get_blob_service_client_value_error(self, mock_env_vars):
         """Test blob service client initialization with invalid connection string"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         with patch('app.storage.BlobServiceClient.from_connection_string', side_effect=ValueError("Invalid connection string")):
             client = _get_blob_service_client()
         
@@ -41,6 +49,9 @@ class TestStorage:
 
     def test_get_blob_service_client_exception(self, mock_env_vars):
         """Test blob service client initialization with general exception"""
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
+        
         with patch('app.storage.BlobServiceClient.from_connection_string', side_effect=Exception("General error")):
             client = _get_blob_service_client()
         
@@ -48,10 +59,15 @@ class TestStorage:
 
     def test_create_container_local_mode(self, mock_env_vars):
         """Test container creation in local mode"""
-        with patch('app.storage.Config.LOCAL_MODE', True):
-            result = create_container("test-container")
+        # Reload config to pick up mocked environment variables
+        importlib.reload(app.config)
         
+        with patch('app.storage.Config.LOCAL_MODE', 'true'):
+            with patch('app.storage.os.makedirs') as mock_makedirs:
+                result = create_container("test-container")
+                
         assert result is True
+        mock_makedirs.assert_called_once()
 
     def test_create_container_success(self, mock_env_vars, mock_blob_service_client):
         """Test successful container creation"""
