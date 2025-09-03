@@ -1,29 +1,13 @@
 import logging
 import json
 import re
-import os
-import base64
-from datetime import datetime, timezone
+import os 
 from typing import List, Dict, Any, Optional
 from azure.search.documents import SearchClient
 from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
 
 logger = logging.getLogger(__name__)
-
-def sanitize_id_for_search(key: str) -> str:
-    """
-    Sanitizes an ID for Azure Search, ensuring it matches the format used
-    during document upload.
-    """
-    if not key:
-        return "default_key"
-    
-    # Replace invalid characters with underscores (matching restructuring.py approach)
-    sanitized = re.sub(r'[^a-zA-Z0-9_=-]+', '_', key)
-    sanitized = sanitized.strip('_')
-    sanitized = re.sub(r'_{2,}', '_', sanitized)
-    return sanitized
 
 def validate_indexing(
     id_mapping: Dict[str, Dict[str, Any]],
@@ -35,18 +19,12 @@ def validate_indexing(
     Validates the documents indexed in Azure AI Search against the expected documents
     derived from id_mapping. Provides a detailed per-document validation report.
     """
-    start_time = datetime.now(timezone.utc)
-    logger.info(f"Starting Azure AI Search validation at {start_time.isoformat()}.")
-    
     validation_summary = {
         "overall_status": "Not Run",
         "total_indexed_search_documents": 0,
         "total_expected_source_sections": 0,
         "total_indexed_tables_overall": 0,
         "total_indexed_text_sections_overall": 0,
-        "validation_start_time_utc": start_time.isoformat(),
-        "validation_end_time_utc": None,
-        "validation_duration_minutes": None,
         "document_validations": [],
         "errors": []
     }
@@ -77,11 +55,10 @@ def validate_indexing(
 
             expected_sections_for_file = item_data.get("indexed_sections_count", 0)
             
-            # CORRECTED: Match the ID generation from the restructuring script
-            expected_indexed_document_ids_in_search = [
-                sanitize_id_for_search(f"{original_file_name_base}_{i + 1}")
-                for i in range(expected_sections_for_file)
-            ]
+            
+            sanitized_file_name_for_section_id = original_file_name_base.lower().replace(' ', '_').replace('-', '_')
+            sanitized_sp_id = sharepoint_item_id.replace('-', '').lower() 
+            
             
             if expected_sections_for_file == 0:
                 doc_validation_result = {
@@ -96,6 +73,13 @@ def validate_indexing(
                 logger.info(f"Validation for '{original_file_name_base}': No expected sections. Status: Match")
                 continue
 
+           
+            expected_indexed_document_ids_in_search = [
+                f"{sanitized_file_name_for_section_id}_{sanitized_sp_id}_slide-{i + 1}" 
+                for i in range(expected_sections_for_file)
+            ]
+            
+            
             filter_clauses = [f"id eq '{doc_id}'" for doc_id in expected_indexed_document_ids_in_search]
             combined_filter = " or ".join(filter_clauses)
             
@@ -104,7 +88,7 @@ def validate_indexing(
                 search_results = search_client.search(
                     search_text="*", 
                     filter=combined_filter, 
-                    select=["id", "content", "tables_content", "slide_number", "section_title"]
+                    select=["id", "content", "tables", "slide_number"] 
                 )
                 documents_for_file = list(search_results)
                 
@@ -135,22 +119,31 @@ def validate_indexing(
                 validation_summary["errors"].append(f"Unexpected search query error for {original_file_name_base}: {e}")
                 continue
 
+
             actual_indexed_sections_for_file = len(documents_for_file)
             indexed_tables_for_file = 0
             indexed_text_sections_for_file = 0
 
+            
             for doc_section in documents_for_file:
                 if doc_section.get("content") and doc_section["content"].strip():
                     indexed_text_sections_for_file += 1
                 
-                # CORRECTED: Check for the 'tables_content' field and ensure it's a non-empty list
-                tables_data = doc_section.get("tables_content")
-                if tables_data and isinstance(tables_data, list) and len(tables_data) > 0:
-                    indexed_tables_for_file += 1
+                if doc_section.get("tables"):
+                    try:
+                        parsed_tables = json.loads(doc_section["tables"])
+                        if isinstance(parsed_tables, list) and len(parsed_tables) > 0:
+                            indexed_tables_for_file += 1
+                    except json.JSONDecodeError:
+                        logger.warning(f"Validation: Could not decode 'tables' for section ID '{doc_section.get('id', 'Unknown')}' of '{original_file_name_base}'. Skipping table count for this section.")
+                    except Exception as inner_e:
+                        logger.warning(f"Validation: Unexpected error checking 'tables' for section ID '{doc_section.get('id', 'Unknown')}' of '{original_file_name_base}': {inner_e}")
 
+            
             validation_summary["total_indexed_tables_overall"] += indexed_tables_for_file
             validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections_for_file
 
+        
             status = "Mismatch (Count Difference)"
             if actual_indexed_sections_for_file == expected_sections_for_file:
                 status = "Match"
@@ -162,7 +155,7 @@ def validate_indexing(
                 status = "Mismatch (Excess Indexed Docs)"
             elif actual_indexed_sections_for_file < expected_sections_for_file and actual_indexed_sections_for_file > 0:
                 status = "Mismatch (Fewer Indexed Docs)"
-            
+                
             doc_validation_result = {
                 "file_id": original_file_name_base, 
                 "expected_sections": expected_sections_for_file,
@@ -175,6 +168,7 @@ def validate_indexing(
             logger.info(f"Validation for '{original_file_name_base}': Expected sections: {expected_sections_for_file}, Actual indexed: {actual_indexed_sections_for_file}. "
                         f"Indexed Tables: {indexed_tables_for_file}, Indexed Text Sections: {indexed_text_sections_for_file} - Status: {status}")
 
+        
         if not validation_summary["errors"] and \
            validation_summary["total_indexed_search_documents"] == validation_summary["total_expected_source_sections"] and \
            validation_summary["total_indexed_search_documents"] > 0: 
@@ -202,17 +196,10 @@ def validate_indexing(
     except HttpResponseError as e:
         validation_summary["overall_status"] = "Failed"
         validation_summary["errors"].append(f"HTTP Error during Azure AI Search validation: {e.reason} (Status: {e.status_code}). Please check search service endpoint and API key.")
-        validation_summary["errors"].append(f"Details: {e.message}")
         logger.error(f"HTTP Error during AI Search validation: {e}", exc_info=True)
     except Exception as e:
         validation_summary["overall_status"] = "Failed"
         validation_summary["errors"].append(f"An unexpected error occurred during Azure AI Search validation: {e}")
         logger.error(f"Unexpected error during AI Search validation: {e}", exc_info=True)
     
-    end_time = datetime.now(timezone.utc)
-    duration = (end_time - start_time).total_seconds() / 60.0
-    
-    validation_summary["validation_end_time_utc"] = end_time.isoformat()
-    validation_summary["validation_duration_minutes"] = round(duration, 2)
-
     return validation_summary

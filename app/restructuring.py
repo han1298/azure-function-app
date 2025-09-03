@@ -3,10 +3,22 @@ import re
 import json
 import logging
 from typing import List, Dict, Any, Optional
-import time
+import time 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+def sanitize_key(key: str) -> str:
+    """
+    Sanitizes a string to be a valid Azure AI Search document key.
+    Replaces any character that is not a letter, digit, underscore, dash, or equals sign with an underscore.
+    """
+    # Allowed characters: letters, digits, _, -, =
+    # Everything else will be replaced with an underscore
+    sanitized_key = re.sub(r'[^a-zA-Z0-9_\-=]', '_', key)
+    
+    # Remove any leading or trailing underscores that might be created
+    return sanitized_key.strip('_')
 
 def clean_text(text: str) -> str:
     """
@@ -18,7 +30,7 @@ def clean_text(text: str) -> str:
     
     text = re.sub(r'(\w+)-\n(\w+)', r'\1\2', text) 
     text = re.sub(r'\s{2,}', ' ', text) 
-    text = text.replace('  ', ' ') 
+    text = text.replace('  ', ' ') 
     return text.strip()
 
 def extract_list_items(text_block: str) -> List[str]:
@@ -33,7 +45,7 @@ def extract_list_items(text_block: str) -> List[str]:
         r'^\s*(?P<marker>(?:\d+\.|\-|\*))\s*(?P<content>.*?)(?=\n\s*(?:\d+\.|\-|\*)|(?:\n{2,})|\Z)',
         re.DOTALL | re.MULTILINE
     )
-    matches = list(list_item_pattern.finditer(text_block + "\n\n\n")) 
+    matches = list_item_pattern.finditer(text_block + "\n\n\n") 
     
     for match in matches:
         item_content = match.group('content')
@@ -52,7 +64,7 @@ def extract_key_value_pairs_from_text(text_block: str) -> List[Dict[str, str]]:
         r'^\s*(?P<key>[A-Za-z\s\-\.\']{2,}?)\s*[:\-]\s*(?P<value>.*?)(?=\n\s*[A-Za-z\s\-\.\']{2,}?\s*[:\-]|(?:\n{2,})|\Z)',
         re.DOTALL | re.MULTILINE
     )
- 
+    
     matches = key_value_pattern.finditer(text_block + "\n\n") 
     for match in matches:
         pairs.append({"term": clean_text(match.group('key')), "definition": clean_text(match.group('value'))})
@@ -66,7 +78,7 @@ def extract_questions_from_text(text_block: str) -> List[str]:
     if not text_block:
         return []
     questions = []
- 
+    
     q_pattern = re.compile(r'^(Q\d+\.\s*.+?)(?=\nQ\d+\.|\n\d+\.|\Z)', re.DOTALL | re.MULTILINE)
     q_matches = q_pattern.findall(text_block + "\nQ")
     if q_matches:
@@ -84,52 +96,30 @@ def extract_questions_from_text(text_block: str) -> List[str]:
 def extract_table_data(table: Dict[str, Any]) -> List[List[str]]: 
     """
     Extracts data from a Document Intelligence table dictionary into a list of lists 
-    (representing rows and columns). Handles tables with invalid structure.
+    (representing rows and columns).
     """
     table_data = []
-    cells = table.get("cells", [])
+    cells = table.get("cells")
     if not cells: 
-        logger.warning("Table has no cells. Skipping table data extraction.")
         return table_data
 
-    # Filter out cells with invalid indices
-    valid_cells = [c for c in cells if c.get("row_index") is not None and c.get("column_index") is not None]
-    
-    if not valid_cells:
-        logger.warning("No cells with valid row/column indices found. Skipping table data extraction.")
+    max_row = max(c.get("row_index", -1) for c in cells) if cells else -1
+    max_col = max(c.get("column_index", -1) for c in cells) if cells else -1
+
+    if max_row < 0 or max_col < 0: 
+        logger.warning(f"Invalid table structure: max_row={max_row}, max_col={max_col}. Skipping table data extraction.")
         return table_data
-
-    try:
-        max_row = max(c.get("row_index", -1) for c in valid_cells)
-        max_col = max(c.get("column_index", -1) for c in valid_cells)
-
-        if max_row < 0 or max_col < 0: 
-            logger.warning(f"Invalid table structure: max_row={max_row}, max_col={max_col}. Skipping table data extraction.")
-            return table_data
-        
-        # Create grid and populate with cell content
-        grid = [['' for _ in range(max_col + 1)] for _ in range(max_row + 1)]
-        
-        for cell in valid_cells:
-            row_idx = cell.get("row_index")
-            col_idx = cell.get("column_index")
-            content = cell.get("content", "")
-            if (row_idx is not None and col_idx is not None and 
-                0 <= row_idx <= max_row and 0 <= col_idx <= max_col):
-                grid[row_idx][col_idx] = clean_text(content)
-        
-        # Remove empty rows and columns if needed
-        non_empty_rows = []
-        for row in grid:
-            if any(cell.strip() for cell in row):
-                non_empty_rows.append(row)
-        
-        table_data = non_empty_rows
-        
-    except Exception as e:
-        logger.error(f"Error extracting table data: {e}")
-        return []
-    
+    grid = [['' for _ in range(max_col + 1)] for _ in range(max_row + 1)]
+    for cell in cells:
+        row_idx = cell.get("row_index")
+        col_idx = cell.get("column_index")
+        content = cell.get("content", "")
+        if row_idx is not None and col_idx is not None and 0 <= row_idx <= max_row and 0 <= col_idx <= max_col:
+            grid[row_idx][col_idx] = clean_text(content)
+        else:
+            logger.warning(f"Cell skipped due to invalid indices: row={row_idx}, col={col_idx}, content='{content[:50]}'")
+    for row in grid:
+        table_data.append(row)
     return table_data
 
 def restructure_document_to_desired_format(
@@ -175,175 +165,71 @@ def restructure_document_to_desired_format(
                             "text_content": "",
                             "tables": [],
                             "title": None,
-                            "raw_text_content": ""
                         }
-                    
                     content = paragraph.get("content", "")
-                    page_content_map[page_number]["raw_text_content"] += " " + content
-
                     if paragraph.get("role") in ["title", "pageHeader", "sectionHeading"]:
                         if page_content_map[page_number]["title"] is None:
                             page_content_map[page_number]["title"] = clean_text(content)
-                        else:
-                            page_content_map[page_number]["title"] += " " + clean_text(content)
+                        else: 
+                            page_content_map[page_number]["text_content"] += " " + clean_text(content)
                     else:
                         page_content_map[page_number]["text_content"] += " " + clean_text(content)
-
+                else:
+                    logger.debug(f"Paragraph skipped due to missing pageNumber in boundingRegions: {paragraph.get('content', 'No content')[:50]}...")
+            else:
+                logger.debug(f"Paragraph skipped due to missing boundingRegions: {paragraph.get('content', 'No content')[:50]}...")
+                
         for table in analyze_result.get("tables", []):
             if table.get("boundingRegions") and len(table["boundingRegions"]) > 0:
                 page_number = table["boundingRegions"][0].get("pageNumber")
-                if page_number is not None:
-                    if page_number not in page_content_map:
-                        page_content_map[page_number] = {
-                            "text_content": "",
-                            "tables": [],
-                            "title": None,
-                            "raw_text_content": ""
-                        }
-                    page_content_map[page_number]["tables"].append(table)
-        
-        for page_num, page_data in sorted(page_content_map.items()):
+                if page_number is not None and page_number in page_content_map:
+                    page_content_map[page_number]["tables"].append(table) 
+                else:
+                    logger.debug(f"Table skipped due to missing boundingRegions/pageNumber or page not in map.")
+            else:
+                logger.debug(f"Table skipped due to missing boundingRegions.")
+
+
+        for page_num in sorted(page_content_map.keys()):
+            page_data = page_content_map.get(page_num, {
+                "text_content": "",
+                "tables": [],
+                "title": None,
+            })
             
-            section_title = page_data.get("title", "") or ""
-            temp_full_text = page_data.get("text_content", "").strip()
+          
+            section_title = page_data["title"] if page_data["title"] else f"Page {page_num}"
+            raw_page_text = page_data["text_content"].strip()
             
-            section_id = f"{restructured_doc['document_id']}_{page_num}"
+            temp_full_text = raw_page_text 
+
+            # Corrected logic to generate and sanitize the key
+            base_filename_without_ext = os.path.splitext(file_name)[0]
+            full_key_string = f"{base_filename_without_ext}_{sp_id}_slide-{page_num}"
+            section_id = sanitize_key(full_key_string)
             
+          
             section_doc: Dict[str, Any] = {
                 "id": section_id,
-                "document_id": restructured_doc["document_id"],
-                "sp_id": sp_id,
+                "document_id": restructured_doc["document_id"], 
+                "sp_id": sp_id, 
                 "slide_number": page_num,
                 "section_title": section_title,
                 "last_modified": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             }
 
+            
             current_page_tables = page_data.get("tables", [])
             extracted_structured_tables = []
-            
             for table_obj in current_page_tables:
-                table_data = extract_table_data(table_obj)
+                table_data = extract_table_data(table_obj) 
                 if table_data:
                     extracted_structured_tables.append(table_data)
-                    for row in table_data:
-                        for cell_content in row:
-                             temp_full_text = temp_full_text.replace(cell_content, '', 1).strip()
-            
-            # NOTE: DO NOT use json.dumps here. Keep it as a list of lists.
-            # The indexing script will handle the final formatting.
+                    table_content_flat = " ".join([" ".join(str(cell) for cell in row) for row in table_data if row]) 
+                    temp_full_text = re.sub(re.escape(table_content_flat), '', temp_full_text, 1) if table_content_flat else temp_full_text
             if extracted_structured_tables:
                 section_doc["tables"] = extracted_structured_tables
-
-            if section_title:
-                if "LEARNING OBJECTIVES" in section_title.upper():
-                    extracted_items = extract_list_items(temp_full_text)
-                    if extracted_items:
-                        section_doc["learning_objective"] = extracted_items
-                        for item in extracted_items:
-                            temp_full_text = temp_full_text.replace(item, '', 1).strip()
-                elif "VOCABULARY" in section_title.upper():
-                    extracted_vocab = extract_key_value_pairs_from_text(temp_full_text)
-                    if extracted_vocab:
-                        section_doc["vocabulary"] = extracted_vocab
-                        for item_dict in extracted_vocab:
-                            try:
-                                combined_text = f"{item_dict['term']}:{item_dict['definition']}"
-                                if combined_text in temp_full_text:
-                                    temp_full_text = temp_full_text.replace(combined_text, '', 1)
-                                else:
-                                    temp_full_text = temp_full_text.replace(item_dict['term'], '', 1).replace(item_dict['definition'], '', 1).strip()
-                            except Exception as e:
-                                logger.error(f"Error replacing vocabulary term/def: {e} for term: '{item_dict['term']}', def: '{item_dict['definition']}'")
-                                pass
-                elif "SUCCESS CRITERIA" in section_title.upper():
-                    extracted_items = extract_list_items(temp_full_text)
-                    if extracted_items:
-                        section_doc["criteria"] = extracted_items
-                        for item in extracted_items:
-                            temp_full_text = temp_full_text.replace(item, '', 1).strip()
-                elif "BIG QUESTION" in section_title.upper():
-                    question_match = re.search(r"(?i)(What is a Big Question|Big Question\?)\s*(.+)", temp_full_text)
-                    if question_match:
-                        section_doc["big_question"] = clean_text(question_match.group(2))
-                        temp_full_text = temp_full_text.replace(question_match.group(0), '', 1).strip()
-                elif "EVALUATION" in section_title.upper() or "SUMMARY" in section_title.upper():
-                    section_doc["summary"] = clean_text(temp_full_text)
-                    temp_full_text = ""
-                elif "REFLECTION" in section_title.upper():
-                    section_doc["reflection_notes"] = clean_text(temp_full_text)
-                    temp_full_text = ""
-                elif "CHALLENGE" in section_title.upper() and ("PROMPT" in section_title.upper() or "ANSWER" in section_title.upper()):
-                    challenge_match = re.search(r"(?i)Challenge Prompt:(.+?)(?=Challenge Answer:|\Z)", temp_full_text, re.DOTALL)
-                    answer_match = re.search(r"(?i)Challenge Answer:(.+)", temp_full_text, re.DOTALL)
-                    if challenge_match:
-                        section_doc["challenge_prompt"] = clean_text(challenge_match.group(1))
-                        temp_full_text = temp_full_text.replace(challenge_match.group(0), '', 1).strip()
-                    if answer_match:
-                        section_doc["challenge_answer"] = clean_text(answer_match.group(1))
-                        temp_full_text = temp_full_text.replace(answer_match.group(0), '', 1).strip()
-                elif "DATE" in section_title.upper():
-                    date_match = re.search(r"\b\d{1,2}(st|nd|rd|th)?\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+\d{4}\b", section_title, re.IGNORECASE)
-                    if date_match:
-                        section_doc["date"] = date_match.group(0)
-
-            if not section_doc.get("learning_objective") and "Learning Objectives" in temp_full_text:
-                lo_match = re.search(r"(?i)Learning Objectives:?\s*(.+?)(?=Success Criteria:|Big Question:|\Z)", temp_full_text, re.DOTALL)
-                if lo_match:
-                    section_doc["learning_objective"] = extract_list_items(lo_match.group(1))
-                    temp_full_text = temp_full_text.replace(lo_match.group(0), '', 1).strip()
-            
-            if not section_doc.get("criteria") and "Success Criteria" in temp_full_text:
-                sc_match = re.search(r"(?i)Success Criteria:?\s*(.+?)(?=Learning Objectives:|Big Question:|\Z)", temp_full_text, re.DOTALL)
-                if sc_match:
-                    section_doc["criteria"] = extract_list_items(sc_match.group(1))
-                    temp_full_text = temp_full_text.replace(sc_match.group(0), '', 1).strip()
-            
-            if not section_doc.get("vocabulary") and "Vocabulary" in temp_full_text:
-                vocab_match = re.search(r"(?i)Vocabulary:?\s*(.+?)(?=Learning Objectives:|Success Criteria:|Big Question:|\Z)", temp_full_text, re.DOTALL)
-                if vocab_match:
-                    found_vocab = extract_key_value_pairs_from_text(vocab_match.group(1))
-                    if found_vocab:
-                        section_doc["vocabulary"] = found_vocab
-                        for item_dict in found_vocab:
-                            try:
-                                combined_text = f"{item_dict['term']}:{item_dict['definition']}"
-                                if combined_text in vocab_match.group(1):
-                                    temp_full_text = temp_full_text.replace(combined_text, '', 1)
-                                else:
-                                    temp_full_text = temp_full_text.replace(item_dict['term'], '', 1).replace(item_dict['definition'], '', 1).strip()
-                            except:
-                                pass
-            
-            if not section_doc.get("big_question") and "Big Question" in temp_full_text:
-                big_q_match = re.search(r"(?i)Big Question:?\s*(.+)", temp_full_text, re.DOTALL)
-                if big_q_match:
-                    section_doc["big_question"] = clean_text(big_q_match.group(1))
-                    temp_full_text = temp_full_text.replace(big_q_match.group(0), '', 1).strip()
-            
-            if not section_doc.get("questions"):
-                extracted_questions = extract_questions_from_text(temp_full_text)
-                if extracted_questions:
-                    section_doc["questions"] = extracted_questions
-                    for question in extracted_questions:
-                        temp_full_text = temp_full_text.replace(question, '', 1).strip()
-
-            if not section_doc.get("answers"):
-                answers_match = re.search(r"(?i)Answers:?\s*(.+)", temp_full_text, re.DOTALL)
-                if answers_match:
-                    extracted_answers = extract_list_items(answers_match.group(1))
-                    if extracted_answers:
-                        section_doc["answers"] = extracted_answers
-                        for answer in extracted_answers:
-                            temp_full_text = temp_full_text.replace(answer, '', 1).strip()
-            
-            if not section_doc.get("challenge"):
-                challenge_match = re.search(r"(?i)Challenge:?\s*(.+)", temp_full_text, re.DOTALL)
-                if challenge_match:
-                    section_doc["challenge"] = clean_text(challenge_match.group(1))
-                    temp_full_text = temp_full_text.replace(challenge_match.group(0), '', 1).strip()
-            
             if "HPL ACPS & VAAS" in section_title.upper():
-                
                 skills_section_match = re.search(r"(?i)(Meta-thinking:.+?)(?=Which HPL skills have you used this lesson and how\?|Cultural Identity Link:|Meaningful connections:|\Z)", temp_full_text, re.DOTALL)
                 if skills_section_match:
                     skills_text = skills_section_match.group(1)
@@ -354,20 +240,162 @@ def restructure_document_to_desired_format(
                         final_skills.extend([s.strip() for s in sentences if s.strip()])
                     if final_skills:
                         section_doc["hpl_skills"] = final_skills
-                    temp_full_text = temp_full_text.replace(skills_text, '', 1).strip()
+                        temp_full_text = temp_full_text.replace(skills_text, '', 1).strip()
 
                 cultural_link_match = re.search(r"(?i)Cultural Identity Link:\s*(.+?)(?=Meaningful connections:|\Z)", temp_full_text, re.DOTALL)
                 if cultural_link_match:
                     section_doc["cultural_link"] = clean_text(cultural_link_match.group(1))
                     temp_full_text = temp_full_text.replace(cultural_link_match.group(0), '', 1).strip()
-                    
+
                 meaningful_connections_match = re.search(r"(?i)Meaningful connections:\s*(.+)", temp_full_text, re.DOTALL)
                 if meaningful_connections_match:
                     section_doc["meaningful_connections"] = clean_text(meaningful_connections_match.group(1))
                     temp_full_text = temp_full_text.replace(meaningful_connections_match.group(0), '', 1).strip()
+            
+            elif "LEARNING OBJECTIVES" in section_title.upper():
+                date_match = re.search(r"(?i)Date:\s*(.+?)(?=\n|Learning Objective:|\Z)", temp_full_text, re.DOTALL)
+                if date_match:
+                    section_doc["date"] = clean_text(date_match.group(1))
+                    temp_full_text = temp_full_text.replace(date_match.group(0), '', 1).strip()
+
+                learning_objective_match = re.search(r"(?i)Learning Objective:\s*(.+?)(?=Lesson Outcomes:|\Z)", temp_full_text, re.DOTALL)
+                if learning_objective_match:
+                    section_doc["learning_objective"] = clean_text(learning_objective_match.group(1))
+                    temp_full_text = temp_full_text.replace(learning_objective_match.group(0), '', 1).strip()
+
+                outcomes_match = re.search(r"(?i)Lesson Outcomes:\s*Discover:\s*(.+?)Develop:\s*(.+?)Master:\s*(.+)", temp_full_text, re.DOTALL)
+                if outcomes_match:
+                    section_doc["outcomes"] = {
+                        "discover": clean_text(outcomes_match.group(1)),
+                        "develop": clean_text(outcomes_match.group(2)),
+                        "master": clean_text(outcomes_match.group(3))
+                    }
+                    temp_full_text = temp_full_text.replace(outcomes_match.group(0), '', 1).strip()
+
+            elif "SUCCESS CRITERIA" in section_title.upper():
+                found_criteria = []
+                if "tables" in section_doc: 
+                    for table_data_list in section_doc["tables"]: 
+                        for row in table_data_list: 
+                            if len(row) > 1 and row[0].isdigit(): 
+                                try:
+                                    found_criteria.append({"id": int(row[0]), "description": clean_text(row[1])})
+                                except ValueError:
+                                    pass 
+            
+                if not found_criteria: 
+                    criteria_list = extract_list_items(temp_full_text)
+                    found_criteria = [{"id": i + 1, "description": item} for i, item in enumerate(criteria_list)]
+                
+                if found_criteria:
+                    section_doc["criteria"] = found_criteria
+
+                    for item_dict in found_criteria:
+                        pattern_to_remove = r'(?m)^\s*(?:\d+\.|\-|\*)\s*' + re.escape(item_dict['description'])
+                        try:
+                            temp_full_text = re.sub(pattern_to_remove, '', temp_full_text, 1)
+                        except re.error as e:
+                            logger.error(f"Regex error removing criteria: {e} for pattern: {pattern_to_remove}, item: '{item_dict['description']}'")
+                            pass
+                temp_full_text = clean_text(temp_full_text)
+
+            elif "KEY VOCABULARY" in section_title.upper():
+                found_vocab = []
+                if "tables" in section_doc: 
+                    for table_data_list in section_doc["tables"]: 
+                        for row in table_data_list: 
+                            if len(row) >= 2 and (':' in row[0] or '-' in row[0]): 
+                                term_val = clean_text(row[0].split(':', 1)[0].split('-', 1)[0])
+                                def_val = clean_text(row[1])
+                                if term_val and def_val:
+                                    found_vocab.append({"term": term_val, "definition": def_val})
+                            elif len(row) >= 2 and row[0] and row[1]: 
+                                found_vocab.append({"term": clean_text(row[0]), "definition": clean_text(row[1])})
+                if not found_vocab: 
+                    found_vocab = extract_key_value_pairs_from_text(temp_full_text)
+
+                if found_vocab:
+                    section_doc["vocabulary"] = found_vocab
+
+                    for item_dict in found_vocab:
+                        try:
+                            combined_text = f"{item_dict['term']}:{item_dict['definition']}"
+                            if combined_text in temp_full_text:
+                                temp_full_text = temp_full_text.replace(combined_text, '', 1)
+                            else: 
+                                temp_full_text = temp_full_text.replace(item_dict['term'], '', 1).replace(item_dict['definition'], '', 1).strip()
+                        except Exception as e:
+                            logger.error(f"Error replacing vocabulary term/def: {e} for term: '{item_dict['term']}', def: '{item_dict['definition']}'")
+                            pass
+                temp_full_text = clean_text(temp_full_text)
+                temp_full_text = re.sub(r'\b\d+\s*\n\s*\d+\b|\b[A-Za-z]{1}\s*\d+\b', '', temp_full_text).strip()
+
+            elif "GL PRACTICE" in section_title.upper() or "AFL.1" in section_title.upper() or "AFL.2" in section_title.upper() or "CHALLENGE" in section_title.upper():
+                questions = extract_questions_from_text(temp_full_text)
+                if questions:
+                    section_doc["questions"] = questions
+                    for q_text in questions:
+                        pattern_to_remove = r'(?m)^\s*(?:Q?\d+\.\s*)?' + re.escape(q_text)
+                        try:
+                            temp_full_text = re.sub(pattern_to_remove, '', temp_full_text, 1)
+                        except re.error as e:
+                            logger.error(f"Regex error removing question: {e} for pattern: {pattern_to_remove}, question: '{q_text}'")
+                            pass
+                temp_full_text = clean_text(temp_full_text)
+
+                challenge_match = re.search(r"(?i)Challenge:\s*(.+?)(?:\nAnswer:|\Z)", temp_full_text, re.DOTALL)
+                challenge_answer_match = re.search(r"(?i)Answer:\s*(.+)", temp_full_text, re.DOTALL)
+                
+                if challenge_match:
+                    challenge_prompt = clean_text(challenge_match.group(1))
+                    if "Classification: General Internal Purpose" in challenge_prompt:
+                        challenge_prompt = challenge_prompt.replace("Classification: General Internal Purpose", "").strip()
                     
-            temp_full_text = re.sub(r"This resource has been created by ALDAR for its schools.*?© ALDAR Properties PJSC", "", temp_full_text, flags=re.IGNORECASE|re.DOTALL)
-            temp_full_text = re.sub(r"www\.aldaracademy\.com", "", temp_full_text, flags=re.IGNORECASE)
+                    section_doc["challenge"] = {"prompt": challenge_prompt}
+                    temp_full_text = temp_full_text.replace(challenge_match.group(0), '', 1).strip()
+
+                    if challenge_answer_match and challenge_answer_match.start() > challenge_match.end(): 
+                        section_doc["challenge"]["answer"] = clean_text(challenge_answer_match.group(1))
+                        if "Classification: General Internal Purpose" in section_doc["challenge"]["answer"]:
+                            section_doc["challenge"]["answer"] = section_doc["challenge"]["answer"].replace("Classification: General Internal Purpose", "").strip()
+                        temp_full_text = temp_full_text.replace(challenge_answer_match.group(0), '', 1).strip()
+                
+                if "ANSWERS" in section_title.upper():
+                    answers = extract_list_items(temp_full_text)
+                    if answers:
+                        section_doc["answers"] = answers
+                        
+                        for ans_text in answers:
+                            pattern_to_remove = r'(?m)^\s*(?:\d+\.\s*)?' + re.escape(ans_text)
+                            try:
+                                temp_full_text = re.sub(pattern_to_remove, '', temp_full_text, 1)
+                            except re.error as e:
+                                logger.error(f"Regex error removing answer: {e} for pattern: {pattern_to_remove}, answer: '{ans_text}'")
+                                pass
+                        temp_full_text = clean_text(temp_full_text)
+
+            elif any(keyword in section_title.upper() for keyword in ["TEACHER INPUT", "MAIN ACTIVITY", "STRETCH/", "CHALLENGE /MASTER", "INDEPENDENT PRACTICE / MASTER"]):
+                summary_match = re.search(r"(?i)Summary:\s*(.+)", temp_full_text, re.DOTALL)
+                if summary_match:
+                    section_doc["summary"] = clean_text(summary_match.group(1))
+                    temp_full_text = temp_full_text.replace(summary_match.group(0), '', 1).strip()
+
+            elif "REFLECTION" in section_title.upper():
+                outcomes_match = re.search(r"(?i)Outcomes:\s*Discover:\s*(.+?)Develop:\s*(.+?)Master:\s*(.+)", temp_full_text, re.DOTALL)
+                if outcomes_match:
+                    section_doc["outcomes"] = {
+                        "discover": clean_text(outcomes_match.group(1)),
+                        "develop": clean_text(outcomes_match.group(2)),
+                        "master": clean_text(outcomes_match.group(3))
+                    }
+                    temp_full_text = temp_full_text.replace(outcomes_match.group(0), '', 1).strip()
+                
+                if temp_full_text.strip():
+                    section_doc["reflection_notes"] = temp_full_text.strip()
+                    temp_full_text = "" 
+
+
+            temp_full_text = re.sub(r"Classification: General Internal Purpose", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"White Rose MATHS|White Rose Education \d{4}", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Metathinking Falcon|Analysing Owl|Realising Ant|Linking Spider|Creating Camel|Empathetic Dolphin|Hard-working Beaver", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = re.sub(r"Which HPL character have you used in this lesson\?\nWhich HPL skills have you used this lesson and how\?", "", temp_full_text, flags=re.IGNORECASE)
@@ -375,15 +403,14 @@ def restructure_document_to_desired_format(
             temp_full_text = re.sub(r"Visual Keys\s*Higher order thinking question\s*timer/fluency\s*Collaboration\s*Creativity\s*Communication\s*Courage\s*Critical thinking\s*Talk to your partner\s*Assessment for learning", "", temp_full_text, flags=re.IGNORECASE)
             temp_full_text = clean_text(temp_full_text)
 
-            section_doc["content"] = temp_full_text.strip()  
+            section_doc["content"] = temp_full_text.strip() 
 
             slides_data.append(section_doc)
 
     except (KeyError, IndexError, TypeError) as e:
-        logger.error(f"Error during restructuring for file '{file_name}': {e}. Analyze result might be in an unexpected format or has a corrupt section. Continuing with other sections if possible.")
-        logger.error(f"Full traceback:\n", exc_info=True)
+        logger.error(f"Error during restructuring for file '{file_name}': {e}. Analyze result might be in an unexpected format or parsing logic failed.", exc_info=True)
+        restructured_doc["content_sections"] = slides_data
+        return restructured_doc 
 
-    for doc in slides_data:
-        restructured_doc["content_sections"].append(doc)
-    
+    restructured_doc["content_sections"] = slides_data 
     return restructured_doc

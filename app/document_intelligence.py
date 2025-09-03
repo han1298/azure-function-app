@@ -1,13 +1,19 @@
 import logging
 import os
 import json
-import time
-from typing import Dict, Any, Optional
+import uuid
+import requests
+from typing import Dict, Any, List
+from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_exception_type
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
-from azure.core.exceptions import HttpResponseError, ServiceRequestError
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from azure.core.exceptions import HttpResponseError
+from datetime import datetime, timezone
 from app.config import Config
+from app.embedding import generate_embeddings_for_restructured_document
+from app.indexing import upload_embedded_document_to_search
+from app.restructuring import restructure_document_to_desired_format
+
 
 logger = logging.getLogger(__name__)
 _document_intelligence_client = None
@@ -18,137 +24,156 @@ def _get_document_intelligence_client() -> DocumentIntelligenceClient:
     if _document_intelligence_client is None:
         if not Config.DI_ENDPOINT or not Config.DI_API_KEY:
             logger.error("Document Intelligence endpoint or key is not configured.")
-            logger.error(f"DI_ENDPOINT: {Config.DI_ENDPOINT}")
-            logger.error(f"DI_API_KEY: {'***' + Config.DI_API_KEY[-4:] if Config.DI_API_KEY else 'None'}")
-            return None
+            return None 
         try:
             _document_intelligence_client = DocumentIntelligenceClient(
                 endpoint=Config.DI_ENDPOINT,
                 credential=AzureKeyCredential(Config.DI_API_KEY)
             )
-            logger.info("Azure Document Intelligence client initialized successfully.")
+            logger.info("Azure Document Intelligence client initialized.")
         except Exception as e:
-            logger.error(f"Failed to initialize Document Intelligence client: {e}", exc_info=True)
+            logger.error(f"Failed to initialize Azure Document Intelligence client: {e}", exc_info=True)
             _document_intelligence_client = None
+            raise 
     return _document_intelligence_client
+
 
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
-    retry=retry_if_exception_type((HttpResponseError, ServiceRequestError)),
-    before_sleep=lambda retry_state: logger.warning(
-        f"Retrying Document Intelligence analysis due to error: {retry_state.outcome.exception()}. "
-        f"Attempt {retry_state.attempt_number}/3"
-    )
+    retry=retry_if_exception_type((HttpResponseError,)),
+    before_sleep=lambda retry_state: logger.info(f"Retrying document analysis due to transient error: {retry_state.outcome.exception()}")
 )
-def analyze_pdf_and_extract(pdf_bytes: bytes) -> Optional[Dict[str, Any]]:
+def analyze_document_with_retry(client, document_bytes):
     """
-    Analyzes a PDF and returns the raw Document Intelligence output.
+    Analyzes document bytes with retry logic using the Document Intelligence client.
     """
-    logger.info(f"Starting Document Intelligence analysis for PDF of size: {len(pdf_bytes)} bytes")
-    
-    if not pdf_bytes or len(pdf_bytes) < 1000:
-        logger.warning(f"File too small or empty: {len(pdf_bytes) if pdf_bytes else 0} bytes. Skipping analysis.")
-        return None
-        
+    poller = client.begin_analyze_document("prebuilt-layout", document_bytes)
+    return poller.result()
+
+
+def analyze_pdf_and_extract(pdf_bytes: bytes, original_file_name: str, sp_id: str, id_mapping: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Analyzes PDF bytes using Document Intelligence and returns the raw result.
+
+    Args:
+        pdf_bytes (bytes): The content of the PDF file.
+        original_file_name (str): The original name of the PDF file (e.g., 'my_doc.pptx').
+        sp_id (str): The SharePoint ID of the document, used for unique identification.
+        id_mapping (Dict[str, Any]): The dictionary tracking processed documents.
+
+    Returns:
+        Dict[str, Any]: The raw Document Intelligence output if successful, None otherwise.
+    """
+    logger.info(f"Starting analysis for '{original_file_name}' (SharePoint ID: {sp_id}).")
+
     di_client = _get_document_intelligence_client()
     if not di_client:
-        logger.error("Document Intelligence client not available. Check DI_ENDPOINT and DI_API_KEY configuration.")
+        logger.error(f"Document Intelligence client not available for '{original_file_name}'. Skipping.")
         return None
-        
-    logger.info("Starting Document Intelligence analysis with 10-minute timeout...")
-    start_time = time.time()
-    
+
     try:
-        logger.debug(f"Making request to Document Intelligence endpoint: {Config.DI_ENDPOINT}")
-        logger.debug(f"PDF size: {len(pdf_bytes)} bytes")
+        # Step 1: Analyze the document using Document Intelligence
+        logger.info(f"Analyzing document '{original_file_name}' with Document Intelligence...")
+        di_output_result = analyze_document_with_retry(di_client, pdf_bytes)
+
+        # Check if any content was extracted.
+        if not (di_output_result.paragraphs or di_output_result.tables):
+            logger.warning(f"Document Intelligence extraction returned no valid paragraphs or tables for '{original_file_name}'. Skipping.")
+            return None
+
+        logger.info(f"Successfully analyzed document '{original_file_name}'.")
         
-        poller = di_client.begin_analyze_document(
-            "prebuilt-layout", 
-            pdf_bytes,
-            content_type="application/octet-stream",
-        )
+        # Convert SDK model output to a dictionary for easier consumption by restructuring.py
+        di_output_result_dict = {
+            "paragraphs": [],
+            "tables": [],
+            "pages": [],
+        }
+
+        if di_output_result.paragraphs:
+            for p_obj in di_output_result.paragraphs:
+                paragraph_dict = {
+                    "content": p_obj.content,
+                    "role": p_obj.role,
+                    "boundingRegions": []
+                }
+                if p_obj.bounding_regions:
+                    for br_obj in p_obj.bounding_regions:
+                        polygon_points = []
+                        if br_obj.polygon:
+                            if all(isinstance(p, (float, int)) for p in br_obj.polygon):
+                                for i in range(0, len(br_obj.polygon), 2):
+                                    if i + 1 < len(br_obj.polygon):
+                                        polygon_points.append({"x": br_obj.polygon[i], "y": br_obj.polygon[i+1]})
+                                    else:
+                                        logger.warning(f"Skipping odd-numbered polygon point for paragraph bounding region: {br_obj.polygon[i]}.")
+                            else:
+                                for pt in br_obj.polygon:
+                                    if hasattr(pt, 'x') and hasattr(pt, 'y'):
+                                        polygon_points.append({"x": pt.x, "y": pt.y})
+                                    else:
+                                        logger.warning(f"Skipping malformed polygon point type ({type(pt)}) for paragraph bounding region. Value: {pt}.")
+                        br_dict = {
+                            "pageNumber": br_obj.page_number,
+                            "polygon": polygon_points
+                        }
+                        paragraph_dict["boundingRegions"].append(br_dict)
+                di_output_result_dict["paragraphs"].append(paragraph_dict)
+
+        if di_output_result.tables:
+            for t_obj in di_output_result.tables:
+                table_dict = {
+                    "cells": [], 
+                    "boundingRegions": []
+                }
+                if t_obj.cells:
+                    for cell_obj in t_obj.cells:
+                        cell_dict = {
+                            "content": cell_obj.content,
+                            "row_index": cell_obj.row_index,
+                            "column_index": cell_obj.column_index,
+                        }
+                        table_dict["cells"].append(cell_dict)
+                if t_obj.bounding_regions:
+                    for br_obj in t_obj.bounding_regions:
+                        polygon_points = []
+                        if br_obj.polygon:
+                            if all(isinstance(p, (float, int)) for p in br_obj.polygon):
+                                for i in range(0, len(br_obj.polygon), 2):
+                                    if i + 1 < len(br_obj.polygon):
+                                        polygon_points.append({"x": br_obj.polygon[i], "y": br_obj.polygon[i+1]})
+                                    else:
+                                        logger.warning(f"Skipping odd-numbered polygon point for table bounding region: {br_obj.polygon[i]}.")
+                            else:
+                                for pt in br_obj.polygon:
+                                    if hasattr(pt, 'x') and hasattr(pt, 'y'):
+                                        polygon_points.append({"x": pt.x, "y": pt.y})
+                                    else:
+                                        logger.warning(f"Skipping malformed polygon point type ({type(pt)}) for table bounding region. Value: {pt}.")
+                        br_dict = {
+                            "pageNumber": br_obj.page_number,
+                            "polygon": polygon_points
+                        }
+                        table_dict["boundingRegions"].append(br_dict)
+                di_output_result_dict["tables"].append(table_dict)
+
+        if di_output_result.pages:
+            for page_obj in di_output_result.pages:
+                page_dict = {
+                    "page_number": page_obj.page_number,
+                    "width": page_obj.width,
+                    "height": page_obj.height,
+                    "unit": page_obj.unit,
+                }
+                di_output_result_dict["pages"].append(page_dict)
         
-        logger.info("Document Intelligence analysis started. Waiting for completion...")
-        
-        di_result = poller.result()
-        analysis_time = time.time() - start_time
-        
-        logger.info(f"✅ Document Intelligence analysis completed successfully in {analysis_time:.2f} seconds.")
-        logger.info(f"Analysis result contains {len(di_result.pages) if di_result.pages else 0} pages")
-        logger.info(f"Analysis result contains {len(di_result.paragraphs) if di_result.paragraphs else 0} paragraphs")
-        logger.info(f"Analysis result contains {len(di_result.tables) if di_result.tables else 0} tables")
-        
-        return di_result.as_dict()
-        
+        # Return the raw DI output for further processing in function_app.py
+        return di_output_result_dict
+
     except HttpResponseError as e:
-        analysis_time = time.time() - start_time
-        logger.error(f"❌ Azure Document Intelligence API HTTP Error after {analysis_time:.2f} seconds:")
-        logger.error(f"   Status Code: {e.status_code}")
-        logger.error(f"   Error Message: {e.message}")
-        logger.error(f"   Reason: {e.reason}")
-        if e.status_code == 400:
-            logger.error("   This is a Bad Request error. Possible causes:")
-            logger.error("   - Invalid PDF format")
-            logger.error("   - PDF is corrupted")
-            logger.error("   - PDF is password protected")
-        elif e.status_code == 401:
-            logger.error("   Unauthorized error. Check your DI_API_KEY.")
-        elif e.status_code == 403:
-            logger.error("   Forbidden error. Check your subscription and permissions.")
-        elif e.status_code == 404:
-            logger.error("   Not Found error. Check your DI_ENDPOINT URL.")
-        elif e.status_code == 429:
-            logger.error("   Rate limit exceeded. Too many requests.")
-        elif e.status_code == 500:
-            logger.error("   Internal server error from Document Intelligence service.")
-        elif e.status_code == 503:
-            logger.error("   Service temporarily unavailable.")
-        logger.error(f"   Full error details: {str(e)}", exc_info=True)
+        logger.error(f"Azure Document Intelligence API error for '{original_file_name}': {e}", exc_info=True)
         return None
-        
-    except ServiceRequestError as e:
-        analysis_time = time.time() - start_time
-        logger.error(f"❌ Service Request Error after {analysis_time:.2f} seconds (network/connection issue):")
-        logger.error(f"   Error: {str(e)}")
-        logger.error("   Possible causes:")
-        logger.error("   - Network connectivity issue")
-        logger.error("   - DNS resolution failure")
-        logger.error("   - SSL/TLS handshake failure")
-        logger.error("   - Firewall blocking the connection")
-        logger.error(f"   Full error details:", exc_info=True)
-        return None
-        
-    except TimeoutError as e:
-        analysis_time = time.time() - start_time
-        logger.error(f"❌ Timeout Error after {analysis_time:.2f} seconds:")
-        logger.error(f"   The Document Intelligence analysis took too long (>600 seconds)")
-        logger.error(f"   Error: {str(e)}")
-        logger.error("   Possible solutions:")
-        logger.error("   - Increase the timeout further")
-        logger.error("   - Check if the PDF is extremely complex or large")
-        logger.error("   - Contact Azure support for service issues")
-        return None
-        
-    except ConnectionError as e:
-        analysis_time = time.time() - start_time
-        logger.error(f"❌ Connection Error after {analysis_time:.2f} seconds:")
-        logger.error(f"   Error: {str(e)}")
-        logger.error("   Network connection was lost during the analysis")
-        return None
-        
     except Exception as e:
-        analysis_time = time.time() - start_time
-        logger.error(f"❌ Unexpected Error after {analysis_time:.2f} seconds:")
-        logger.error(f"   Error Type: {type(e).__name__}")
-        logger.error(f"   Error Message: {str(e)}")
-        logger.error("   Full traceback:", exc_info=True)
-        
-        if "certificate" in str(e).lower():
-            logger.error("   SSL certificate issue detected. Check your network configuration.")
-        elif "connection" in str(e).lower():
-            logger.error("   Connection issue detected. Check network connectivity to Azure services.")
-        elif "timeout" in str(e).lower():
-            logger.error("   Timeout issue detected. The service may be overloaded.")
-            
+        logger.error(f"An unexpected error occurred during processing of '{original_file_name}': {e}", exc_info=True)
         return None
