@@ -176,8 +176,8 @@ def validate_indexing(
                 
             doc_validation_result = {
                 "file_id": original_file_name_base, 
-                "expected_sections": expected_sections_for_file,
-                "actual_indexed_sections": actual_indexed_sections_for_file,
+                #"sections": expected_sections_for_file,
+                "indexed_sections": actual_indexed_sections_for_file,
                 "indexed_tables": indexed_tables_for_file,
                 "indexed_text_sections": indexed_text_sections_for_file,
                 "status": status
@@ -224,5 +224,9 @@ def validate_indexing(
     end_time = time.time()
     validation_summary["validation_end_time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end_time))
     validation_summary["validation_duration_ms"] = int((end_time - start_time) * 1000)
-    
+    del validation_summary["total_indexed_search_documents"]
+    del validation_summary["total_expected_source_sections"]
+    del validation_summary["total_indexed_tables_overall"]
+    del validation_summary["total_indexed_text_sections_overall"]
+    del validation_summary["overall_status"]
     return validation_summary

@@ -380,12 +380,12 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     # Step 13: Prepare and return the comprehensive summary report
     summary = {
         "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
-        "total_items_retrieved_from_sharepoint": total_items_retrieved,
+        #"total_items_retrieved_from_sharepoint": total_items_retrieved,
         "processed_successfully_count": processed_successfully_count,
         "skipped_summary": {
-            "total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
-            "skipped_by_filter_count": skipped_by_filter_count,
-            "skipped_by_filter_names": skipped_by_filter_names,
+            #"total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
+            #"skipped_by_filter_count": skipped_by_filter_count,
+            #"skipped_by_filter_names": skipped_by_filter_names,
             "failed_download_count": failed_download_count,
             "failed_download_names": failed_download_names,
             "failed_processing_step_count": failed_processing_step_count,
