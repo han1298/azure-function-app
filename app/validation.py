@@ -14,11 +14,14 @@ def validate_indexing(
     id_mapping: Dict[str, Dict[str, Any]],
     search_service: str,
     index_name: str,
-    api_key: str
+    api_key: str,
+    newly_processed_files: List[Dict[str, Any]] = None,
+    updated_files: List[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Validates the documents indexed in Azure AI Search against the expected documents
     derived from id_mapping. Provides a detailed per-document validation report.
+    Includes information about recently processed files.
     """
     validation_summary = {
         "overall_status": "Not Run",
@@ -26,6 +29,14 @@ def validate_indexing(
         "total_expected_source_sections": 0,
         "total_indexed_tables_overall": 0,
         "total_indexed_text_sections_overall": 0,
+        "recently_processed_files": {
+            "new_files": newly_processed_files or [],
+            "updated_files": updated_files or [],
+            "total_new_files": len(newly_processed_files) if newly_processed_files else 0,
+            "total_updated_files": len(updated_files) if updated_files else 0,
+            "total_recently_processed": (len(newly_processed_files) if newly_processed_files else 0) + 
+                                      (len(updated_files) if updated_files else 0)
+        },
         "document_validations": [],
         "errors": [],
         "validation_start_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -181,7 +192,6 @@ def validate_indexing(
                 "indexed_tables": indexed_tables_for_file,
                 "indexed_text_sections": indexed_text_sections_for_file,
                 "status": status
-                # Removed found_document_ids field as requested
             }
             validation_summary["document_validations"].append(doc_validation_result)
             logger.info(f"Validation for '{original_file_name_base}': Expected: {expected_sections_for_file}, Actual: {actual_indexed_sections_for_file}. Status: {status}")
