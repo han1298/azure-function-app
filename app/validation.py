@@ -133,8 +133,14 @@ def validate_indexing(
                 expected_sections = meta.get("indexed_sections_count", 0)
 
                 if expected_sections == 0:
-                    doc_val = {"file_id": base_name, "expected_sections": 0, "actual_indexed_sections": 0,
-                               "indexed_tables": 0, "status": "Match (No expected sections)"}
+                    doc_val = {
+                        "file_id": base_name, 
+                        "expected_sections": 0, 
+                        "actual_indexed_sections": 0,
+                        "indexed_tables": 0,
+                        "indexed_text_sections": 0,
+                        "status": "Match (No expected sections)"
+                    }
                     validation_summary["document_validations"].append(doc_val)
                     logger.info(f"No expected sections for '{base_name}', status Match")
                     continue
@@ -238,9 +244,10 @@ def validate_indexing(
                     "expected_sections": expected_sections,
                     "actual_indexed_sections": actual_sections,
                     "indexed_tables": indexed_tables,
+                    "indexed_text_sections": indexed_text_sections,
                     "status": status
                 })
-                logger.info(f"Validation for '{base_name}': Expected {expected_sections}, Actual {actual_sections}, Status {status}")
+                logger.info(f"Validation for '{base_name}': Expected {expected_sections}, Actual {actual_sections}, Text Sections: {indexed_text_sections}, Status {status}")
 
             # Compute overall validation status
             errors_present = validation_summary["errors"]
