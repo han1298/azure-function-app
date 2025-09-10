@@ -93,8 +93,12 @@ def validate_indexing(
             except Exception as debug_e:
                 logger.warning(f"Could not fetch sample documents for debugging: {debug_e}")
 
-        # Calculate expected sections
-        expected_total_sections = sum(item_data.get("indexed_sections_count", 0) for item_data in id_mapping.values())
+        # Calculate expected sections - FIXED: Ensure we're counting all sections properly
+        expected_total_sections = 0
+        for item_data in id_mapping.values():
+            sections_count = item_data.get("indexed_sections_count", 0)
+            if isinstance(sections_count, int) and sections_count > 0:
+                expected_total_sections += sections_count
         validation_summary["total_expected_source_sections"] = expected_total_sections
 
         # Check for orphaned documents (sp_ids not in id_mapping)
