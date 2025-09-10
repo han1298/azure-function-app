@@ -10,6 +10,7 @@ import gc
 from datetime import datetime, timezone
 from azure.search.documents import SearchClient
 from azure.core.credentials import AzureKeyCredential
+import re
 
 # Load local.settings.json if running locally - DO THIS FIRST
 settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
@@ -132,6 +133,36 @@ def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
     except Exception as e:
         logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
         return False
+        
+def delete_stale_documents_for_updated_file(new_sp_id: str, id_mapping: dict) -> None:
+    """
+    Finds and deletes documents associated with old sp_ids for a file that was updated.
+    This is necessary when a file is re-uploaded, and gets a new sp_id.
+    """
+    try:
+        new_file_name = id_mapping[new_sp_id]['name']
+        logger.info(f"Checking for stale documents for updated file '{new_file_name}' (new sp_id: {new_sp_id}).")
+        
+        stale_sp_ids = []
+        for old_sp_id, old_file_info in id_mapping.items():
+            if old_sp_id != new_sp_id and old_file_info['name'] == new_file_name:
+                stale_sp_ids.append(old_sp_id)
+        
+        if stale_sp_ids:
+            logger.warning(f"Found stale sp_ids for '{new_file_name}': {stale_sp_ids}. Deleting associated documents.")
+            for sp_id in stale_sp_ids:
+                if delete_documents_from_search_by_sp_id(sp_id):
+                    logger.info(f"Successfully deleted stale documents for sp_id '{sp_id}'.")
+                    # Remove the old entry from the mapping as well
+                    id_mapping.pop(sp_id, None)
+                else:
+                    logger.error(f"Failed to delete stale documents for sp_id '{sp_id}'.")
+        else:
+            logger.info(f"No stale documents found for '{new_file_name}'.")
+
+    except Exception as e:
+        logger.error(f"An error occurred while deleting stale documents: {e}", exc_info=True)
+
 
 def cleanup_orphaned_search_documents():
     """
@@ -383,6 +414,16 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             
         logger.info(f"Processing PPTX file: {name} (SharePoint ID: {sp_id})")
         base_name = os.path.splitext(name)[0]
+        
+        # --- NEW LOGIC: Check for existing file with same name but different ID
+        for existing_sp_id, existing_file_info in id_mapping.items():
+            if existing_file_info.get("name") == name and existing_sp_id != sp_id:
+                logger.warning(f"File '{name}' has a new SharePoint ID. Old ID: {existing_sp_id}, New ID: {sp_id}. Deleting old documents.")
+                # Use the new helper function to delete old documents
+                delete_stale_documents_for_updated_file(sp_id, id_mapping)
+                break
+        # --- END NEW LOGIC
+        
         try:
             # Download the SharePoint item as PDF bytes
             logger.info(f"Downloading PDF bytes for '{name}'")
@@ -492,12 +533,18 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 continue
 
             logger.info(f"Uploading {len(sections_to_upload)} sections for '{name}' to Azure AI Search.")
+            
+            # --- NEW LOGIC: Delete old documents before uploading new ones.
+            # This handles the case where the file was updated, but the delta
+            # sync treated it as a new file (which it does if the sp_id changes).
+            # The 'delete_stale_documents_for_updated_file' function above should handle this.
+            
+            # Now, upload the new documents.
             search_upload_success = upload_embedded_document_to_search(sections_to_upload)
 
             if search_upload_success:
                 logger.info(f"Successfully uploaded documents for '{name}'. Updating ID mapping.")
                 
-                # FIXED: Only mark as updated if file actually changed
                 is_new_file = sp_id not in id_mapping
                 file_info = {
                     "name": name,

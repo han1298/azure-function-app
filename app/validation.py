@@ -156,7 +156,7 @@ def validate_indexing(
                     break
                 except HttpResponseError as e:
                     logger.warning(f"Attempt {attempt + 1}/{max_search_retries}: Search for sp_id '{sharepoint_item_id}' failed: {e}")
-                    if attempt < max_search_retries - 1:
+                    if attempt < max_retries - 1:
                         time.sleep(retry_delay)
                     else:
                         logger.error(f"Failed to search for sp_id '{sharepoint_item_id}' after {max_search_retries} attempts")
@@ -222,18 +222,19 @@ def validate_indexing(
 
             validation_summary["total_indexed_tables_overall"] += indexed_tables_for_file
             validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections_for_file
-
-            status = "Mismatch (Count Difference)"
+            
+            # Use a more descriptive status check
+            status = "Mismatch"
             if actual_indexed_sections_for_file == expected_sections_for_file:
                 status = "Match"
-            elif actual_indexed_sections_for_file > 0 and expected_sections_for_file == 0:
-                status = "Partial (Source Missing Expected Count)"
-            elif actual_indexed_sections_for_file == 0 and expected_sections_for_file > 0:
-                status = "Missing (No Docs Indexed)"
             elif actual_indexed_sections_for_file > expected_sections_for_file:
                 status = "Mismatch (Excess Indexed Docs)"
-            elif actual_indexed_sections_for_file < expected_sections_for_file and actual_indexed_sections_for_file > 0:
+            elif actual_indexed_sections_for_file < expected_sections_for_file:
                 status = "Mismatch (Fewer Indexed Docs)"
+            elif actual_indexed_sections_for_file == 0 and expected_sections_for_file > 0:
+                status = "Missing (No Docs Indexed)"
+            elif actual_indexed_sections_for_file > 0 and expected_sections_for_file == 0:
+                status = "Partial (Source Missing Expected Count)"
                 
             doc_validation_result = {
                 "file_id": original_file_name_base,
