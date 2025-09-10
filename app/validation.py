@@ -1,9 +1,8 @@
 import logging
 import json
-import re
 import os
 import time
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from azure.search.documents import SearchClient
 from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
@@ -19,9 +18,8 @@ def validate_indexing(
     updated_files: List[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
-    Validates the documents indexed in Azure AI Search against the expected documents
-    derived from id_mapping. Provides a detailed per-document validation report.
-    Includes information about recently processed files.
+    Validates the documents indexed in Azure AI Search against the expected documents.
+    Provides a detailed per-document validation report including recent files.
     """
     validation_summary = {
         "overall_status": "Not Run",
@@ -34,8 +32,7 @@ def validate_indexing(
             "updated_files": updated_files or [],
             "total_new_files": len(newly_processed_files) if newly_processed_files else 0,
             "total_updated_files": len(updated_files) if updated_files else 0,
-            "total_recently_processed": (len(newly_processed_files) if newly_processed_files else 0) + 
-                                      (len(updated_files) if updated_files else 0)
+            "total_recently_processed": (len(newly_processed_files) if newly_processed_files else 0) + (len(updated_files) if updated_files else 0)
         },
         "document_validations": [],
         "orphaned_sp_ids": [],
@@ -49,8 +46,8 @@ def validate_indexing(
 
     if not all([search_service, index_name, api_key]):
         validation_summary["overall_status"] = "Skipped"
-        validation_summary["errors"].append("Azure AI Search configuration (endpoint, index name, or key) is incomplete for validation.")
-        logger.warning(validation_summary["errors"][0])
+        validation_summary["errors"].append("Azure AI Search configuration incomplete for validation.")
+        logger.warning(validation_summary["errors"][-1])
         return validation_summary
 
     try:
@@ -60,229 +57,189 @@ def validate_indexing(
             credential=AzureKeyCredential(api_key)
         )
 
-        # Validate id_mapping entries
-        for sharepoint_item_id, item_data in id_mapping.items():
-            if not item_data.get("name") or not isinstance(item_data.get("indexed_sections_count", 0), int):
-                validation_summary["errors"].append(f"Invalid id_mapping entry for sp_id '{sharepoint_item_id}': Missing name or invalid indexed_sections_count")
-                logger.warning(f"Invalid id_mapping entry for sp_id '{sharepoint_item_id}': {item_data}")
-
-        # Retry document count to handle eventual consistency
         max_retries = 3
-        retry_delay = 2  # seconds
-        total_indexed_count_in_search = 0
+        retry_delay = 2
+
+        # Get total document count with retries
         for attempt in range(max_retries):
             try:
-                total_indexed_count_in_search = search_client.get_document_count()
-                validation_summary["total_indexed_search_documents"] = total_indexed_count_in_search
-                logger.info(f"Total documents found in Azure AI Search index '{index_name}': {total_indexed_count_in_search}")
+                total_count = search_client.get_document_count()
+                validation_summary["total_indexed_search_documents"] = total_count
+                logger.info(f"Total documents in index '{index_name}': {total_count}")
                 break
             except HttpResponseError as e:
-                logger.warning(f"Attempt {attempt + 1}/{max_retries}: Failed to get document count: {e}")
-                if attempt < max_retries - 1:
+                logger.warning(f"Attempt {attempt+1}/{max_retries} failed getting document count: {e}")
+                if attempt < max_retries -1:
                     time.sleep(retry_delay)
                 else:
                     raise
 
-        # DEBUG: Get sample documents to see actual ID structure
-        if total_indexed_count_in_search > 0:
-            try:
-                sample_docs = list(search_client.search(search_text="*", select=["id", "document_id", "sp_id"], top=3))
-                logger.info(f"Sample document IDs in index: {[doc.get('id', 'N/A') for doc in sample_docs]}")
-                logger.info(f"Sample document_id fields: {[doc.get('document_id', 'N/A') for doc in sample_docs]}")
-                logger.info(f"Sample sp_id fields: {[doc.get('sp_id', 'N/A') for doc in sample_docs]}")
-            except Exception as debug_e:
-                logger.warning(f"Could not fetch sample documents for debugging: {debug_e}")
-
-        # Calculate expected sections - FIXED: Ensure we're counting all sections properly
-        expected_total_sections = 0
-        for item_data in id_mapping.values():
-            sections_count = item_data.get("indexed_sections_count", 0)
-            if isinstance(sections_count, int) and sections_count > 0:
-                expected_total_sections += sections_count
+        # Calculate expected total sections
+        expected_total_sections = sum(
+            item.get("indexed_sections_count", 0) for item in id_mapping.values() if isinstance(item.get("indexed_sections_count", 0), int)
+        )
         validation_summary["total_expected_source_sections"] = expected_total_sections
 
-        # Check for orphaned documents (sp_ids not in id_mapping)
+        # Check for orphaned SP IDs
         try:
             valid_sp_ids = set(id_mapping.keys())
-            all_indexed_sp_ids = set()
-            search_results = search_client.search(
-                search_text="*",
-                select="sp_id",
-                include_total_count=True
-            )
+            all_sp_ids = set()
+            search_results = search_client.search(search_text="*", select="sp_id", include_total_count=True)
             for result in search_results:
                 sp_id = result.get("sp_id")
                 if sp_id:
-                    all_indexed_sp_ids.add(sp_id)
-            orphaned_sp_ids = all_indexed_sp_ids - valid_sp_ids
+                    all_sp_ids.add(sp_id)
+            orphaned_sp_ids = all_sp_ids - valid_sp_ids
             if orphaned_sp_ids:
                 validation_summary["orphaned_sp_ids"] = list(orphaned_sp_ids)
-                logger.warning(f"Found {len(orphaned_sp_ids)} orphaned sp_ids in index: {list(orphaned_sp_ids)}")
+                logger.warning(f"Found orphaned sp_ids: {list(orphaned_sp_ids)}")
         except Exception as e:
-            logger.warning(f"Failed to check for orphaned sp_ids: {e}")
+            logger.warning(f"Failed to check orphaned sp_ids: {e}")
 
-        # Validate each file
-        for sharepoint_item_id, item_data in id_mapping.items():
-            original_file_name_full = item_data.get("name", "Unknown File.tmp")
-            original_file_name_base = os.path.splitext(original_file_name_full)[0]
-            expected_sections_for_file = item_data.get("indexed_sections_count", 0)
-            
-            if expected_sections_for_file == 0:
-                doc_validation_result = {
-                    "file_id": original_file_name_base,
-                    "expected_sections": 0,
-                    "actual_indexed_sections": 0,
-                    "indexed_tables": 0,
-                    "indexed_text_sections": 0,
-                    "status": "Match (No expected sections)"
-                }
-                validation_summary["document_validations"].append(doc_validation_result)
-                logger.info(f"Validation for '{original_file_name_base}': No expected sections. Status: Match")
+        # Validate per file
+        for sp_id, meta in id_mapping.items():
+            full_name = meta.get("name", "Unknown.tmp")
+            base_name = os.path.splitext(full_name)[0]
+            expected_sections = meta.get("indexed_sections_count", 0)
+
+            if expected_sections == 0:
+                doc_val = {"file_id": base_name, "expected_sections": 0, "actual_indexed_sections": 0,
+                           "indexed_tables": 0, "indexed_text_sections": 0, "status": "Match (No expected sections)"}
+                validation_summary["document_validations"].append(doc_val)
+                logger.info(f"No expected sections for '{base_name}', status Match")
                 continue
-            
-            # Primary search strategy: sp_id filter
+
             documents_for_file = []
-            max_search_retries = 3
-            for attempt in range(max_search_retries):
+            # Search by sp_id first
+            for attempt in range(max_retries):
                 try:
-                    search_results = search_client.search(
-                        search_text="*",
-                        filter=f"sp_id eq '{sharepoint_item_id}'",
-                        select=["id", "content", "tables", "slide_number", "document_id", "sp_id"],
-                        top=1000
-                    )
-                    documents_for_file = list(search_results)
-                    logger.info(f"Found {len(documents_for_file)} documents for sp_id '{sharepoint_item_id}' using sp_id_filter")
+                    results = search_client.search(search_text="*", filter=f"sp_id eq '{sp_id}'",
+                                                   select=["id","content","tables","document_id","sp_id"], top=1000)
+                    documents_for_file = list(results)
+                    logger.info(f"Found {len(documents_for_file)} documents for sp_id '{sp_id}'")
                     break
                 except HttpResponseError as e:
-                    logger.warning(f"Attempt {attempt + 1}/{max_search_retries}: Search for sp_id '{sharepoint_item_id}' failed: {e}")
+                    logger.warning(f"Attempt {attempt + 1} search by sp_id '{sp_id}': {e}")
                     if attempt < max_retries - 1:
                         time.sleep(retry_delay)
                     else:
-                        logger.error(f"Failed to search for sp_id '{sharepoint_item_id}' after {max_search_retries} attempts")
                         documents_for_file = []
                         break
 
-            # Fallback strategies if no documents found
+            # Fallback exact document_id match
             if not documents_for_file:
-                search_strategies = [
-                    ("document_id_search", f"search.ismatch('{original_file_name_base}', 'document_id')"),
-                    ("content_search", f"search.ismatch('{original_file_name_base}', 'content')"),
-                    ("broad_search", None)
-                ]
-                for strategy_name, search_filter in search_strategies:
+                try:
+                    results = search_client.search(search_text="*", filter=f"document_id eq '{base_name}'",
+                                                   select=["id","content","tables","document_id","sp_id"], top=1000)
+                    docs = list(results)
+                    if docs:
+                        documents_for_file = docs
+                        logger.info(f"Fallback documents found by document_id '{base_name}': {len(docs)}")
+                except Exception as e:
+                    logger.warning(f"Fallback document_id search failed: {e}")
+
+            # Fallback targeted content search
+            if not documents_for_file:
+                try:
+                    results = search_client.search(search_text=f"'{base_name}'",
+                                                   select=["id","content","tables","document_id","sp_id"], top=1000)
+                    filtered_docs = []
+                    for d in results:
+                        doc_id = d.get("document_id","")
+                        content = d.get("content","")
+                        if doc_id == base_name or base_name.lower() in content.lower():
+                            filtered_docs.append(d)
+                    if filtered_docs:
+                        documents_for_file = filtered_docs
+                        logger.info(f"Fallback content search found {len(filtered_docs)} documents for '{base_name}'")
+                except Exception as e:
+                    logger.warning(f"Fallback content search failed: {e}")
+
+            # Debug multi sp_id or doc_id detection
+            if documents_for_file:
+                sp_ids_found = set(d.get("sp_id") for d in documents_for_file)
+                doc_ids_found = set(d.get("document_id") for d in documents_for_file)
+                logger.debug(f"File '{base_name}': expected sp_id '{sp_id}', found sp_ids {sp_ids_found}")
+                logger.debug(f"File '{base_name}': found document_ids {doc_ids_found}")
+                if len(sp_ids_found) > 1 or sp_id not in sp_ids_found:
+                    logger.warning(f"Multiple or mismatched sp_ids found for '{base_name}': {sp_ids_found}")
+                if len(doc_ids_found) > 1 or base_name not in doc_ids_found:
+                    logger.warning(f"Multiple or mismatched document_ids found for '{base_name}': {doc_ids_found}")
+
+            actual_sections = len(documents_for_file)
+            indexed_tables = 0
+            indexed_text_sections = 0
+            for doc in documents_for_file:
+                if doc.get("content") and doc["content"].strip():
+                    indexed_text_sections += 1
+                tables = doc.get("tables")
+                if tables:
                     try:
-                        if strategy_name == "broad_search":
-                            search_results = search_client.search(
-                                search_text=original_file_name_base,
-                                select=["id", "content", "tables", "slide_number", "document_id", "sp_id"],
-                                top=1000
-                            )
-                        else:
-                            search_results = search_client.search(
-                                search_text="*",
-                                filter=search_filter,
-                                select=["id", "content", "tables", "slide_number", "document_id", "sp_id"],
-                                top=1000
-                            )
-                        found_docs = list(search_results)
-                        if found_docs:
-                            documents_for_file = found_docs
-                            logger.info(f"✅ Found {len(found_docs)} documents using {strategy_name}")
-                            break
-                        else:
-                            logger.info(f"❌ No results with {strategy_name}")
-                    except Exception as strategy_error:
-                        logger.warning(f"Search strategy '{strategy_name}' failed: {strategy_error}")
-                        continue
+                        tables_parsed = json.loads(tables) if isinstance(tables, str) else tables
+                        if isinstance(tables_parsed, list) and tables_parsed:
+                            indexed_tables += 1
+                    except Exception:
+                        if tables and str(tables).strip():
+                            indexed_tables += 1
 
-            actual_indexed_sections_for_file = len(documents_for_file)
-            indexed_tables_for_file = 0
-            indexed_text_sections_for_file = 0
+            validation_summary["total_indexed_tables_overall"] += indexed_tables
+            validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections
 
-            for doc_section in documents_for_file:
-                if doc_section.get("content") and doc_section["content"].strip():
-                    indexed_text_sections_for_file += 1
-                
-                if doc_section.get("tables"):
-                    try:
-                        tables_data = doc_section["tables"]
-                        if isinstance(tables_data, str):
-                            parsed_tables = json.loads(tables_data)
-                        else:
-                            parsed_tables = tables_data
-                            
-                        if isinstance(parsed_tables, list) and len(parsed_tables) > 0:
-                            indexed_tables_for_file += 1
-                    except (json.JSONDecodeError, TypeError):
-                        if tables_data and tables_data.strip():
-                            indexed_tables_for_file += 1
-                    except Exception as inner_e:
-                        logger.warning(f"Validation: Unexpected error checking 'tables' for document '{doc_section.get('id', 'Unknown')}': {inner_e}")
-
-            validation_summary["total_indexed_tables_overall"] += indexed_tables_for_file
-            validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections_for_file
-            
-            # Use a more descriptive status check
             status = "Mismatch"
-            if actual_indexed_sections_for_file == expected_sections_for_file:
+            if actual_sections == expected_sections:
                 status = "Match"
-            elif actual_indexed_sections_for_file > expected_sections_for_file:
+            elif actual_sections > expected_sections:
                 status = "Mismatch (Excess Indexed Docs)"
-            elif actual_indexed_sections_for_file < expected_sections_for_file:
+            elif actual_sections < expected_sections:
                 status = "Mismatch (Fewer Indexed Docs)"
-            elif actual_indexed_sections_for_file == 0 and expected_sections_for_file > 0:
+            elif actual_sections == 0 and expected_sections > 0:
                 status = "Missing (No Docs Indexed)"
-            elif actual_indexed_sections_for_file > 0 and expected_sections_for_file == 0:
+            elif actual_sections > 0 and expected_sections == 0:
                 status = "Partial (Source Missing Expected Count)"
-                
-            doc_validation_result = {
-                "file_id": original_file_name_base,
-                "expected_sections": expected_sections_for_file,
-                "actual_indexed_sections": actual_indexed_sections_for_file,
-                "indexed_tables": indexed_tables_for_file,
-                "indexed_text_sections": indexed_text_sections_for_file,
-                "status": status
-            }
-            validation_summary["document_validations"].append(doc_validation_result)
-            logger.info(f"Validation for '{original_file_name_base}': Expected: {expected_sections_for_file}, Actual: {actual_indexed_sections_for_file}. Status: {status}")
 
-        # Overall status calculation
-        if not validation_summary["errors"]:
-            if validation_summary["total_indexed_search_documents"] == validation_summary["total_expected_source_sections"]:
+            validation_summary["document_validations"].append({
+                "file_id": base_name,
+                "expected_sections": expected_sections,
+                "actual_indexed_sections": actual_sections,
+                "indexed_tables": indexed_tables,
+                "indexed_text_sections": indexed_text_sections,
+                "status": status
+            })
+            logger.info(f"Validation for '{base_name}': Expected {expected_sections}, Actual {actual_sections}, Status {status}")
+
+        # Compute overall validation status
+        errors_present = validation_summary["errors"]
+        if not errors_present:
+            total_idx = validation_summary["total_indexed_search_documents"]
+            total_exp = validation_summary["total_expected_source_sections"]
+            if total_idx == total_exp:
                 validation_summary["overall_status"] = "Success"
-                logger.info("✅ Overall AI Search validation: Indexed document count matches total expected sections.")
-            elif validation_summary["total_indexed_search_documents"] == 0 and validation_summary["total_expected_source_sections"] == 0:
+            elif total_idx == 0 and total_exp == 0:
                 validation_summary["overall_status"] = "Success (No Documents Processed/Expected)"
-                logger.info("✅ Overall AI Search validation: No documents processed or expected, counts match.")
-            elif validation_summary["total_indexed_search_documents"] < validation_summary["total_expected_source_sections"]:
+            elif total_idx < total_exp:
                 validation_summary["overall_status"] = "Partial Success (Missing Indexed Docs)"
-                logger.warning(f"⚠️ Overall AI Search validation: Indexed documents ({validation_summary['total_indexed_search_documents']}) are fewer than expected ({validation_summary['total_expected_source_sections']}).")
-            elif validation_summary["total_indexed_search_documents"] > validation_summary["total_expected_source_sections"]:
+            elif total_idx > total_exp:
                 validation_summary["overall_status"] = "Partial Success (Excess Indexed Docs)"
-                logger.warning(f"⚠️ Overall AI Search validation: Indexed documents ({validation_summary['total_indexed_search_documents']}) are more than expected ({validation_summary['total_expected_source_sections']}). Orphaned sp_ids: {validation_summary['orphaned_sp_ids']}")
             else:
                 validation_summary["overall_status"] = "Inconclusive"
-                logger.warning("Overall AI Search validation status is inconclusive.")
         else:
-            validation_summary["overall_status"] = "Failed (See Errors in Validation Log)"
+            validation_summary["overall_status"] = "Failed (See Errors)"
 
     except ResourceNotFoundError:
         validation_summary["overall_status"] = "Failed"
-        validation_summary["errors"].append(f"Azure AI Search index '{index_name}' not found. Please ensure it exists and is correctly named in config.")
-        logger.error(f"Validation failed: Index '{index_name}' not found.")
+        validation_summary["errors"].append(f"Index '{index_name}' not found.")
+        logger.error(f"Index '{index_name}' not found.")
     except HttpResponseError as e:
         validation_summary["overall_status"] = "Failed"
-        validation_summary["errors"].append(f"HTTP Error during Azure AI Search validation: {e.reason} (Status: {e.status_code}). Please check search service endpoint and API key.")
-        logger.error(f"HTTP Error during AI Search validation: {e}", exc_info=True)
+        validation_summary["errors"].append(f"HTTP error: {e.reason} (Status: {e.status_code})")
+        logger.error(f"HTTP error during validation: {e}")
     except Exception as e:
         validation_summary["overall_status"] = "Failed"
-        validation_summary["errors"].append(f"An unexpected error occurred during Azure AI Search validation: {e}")
-        logger.error(f"Unexpected error during AI Search validation: {e}", exc_info=True)
-    
-    # Add timing information
+        validation_summary["errors"].append(f"Unexpected error: {e}")
+        logger.error(f"Unexpected error during validation: {e}")
+
     end_time = time.time()
     validation_summary["validation_end_time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end_time))
     validation_summary["validation_duration_ms"] = int((end_time - start_time) * 1000)
-    
+
     return validation_summary
