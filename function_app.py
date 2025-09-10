@@ -45,7 +45,7 @@ from app.embedding import generate_embeddings_for_restructured_document
 from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
 from app.storage import initialize_local_storage_dirs, delete_file, upload_file_from_bytes, upload_text
 from app.clients import azure_clients
-# from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection
+# from app.postgres_db import create_tables, delete_document_from_postgres, close_pg_connection  # Commented out PostgreSQL
 from app.sharepoint_sync_logs import log_sync_operation, create_sync_log_table
 from app.validation import validate_indexing
 from app.indexing import create_or_update_search_index, upload_embedded_document_to_search
@@ -67,6 +67,7 @@ def cleanup_memory():
     gc.collect()
     logger.debug("Garbage collection performed")
 
+# KEPT FROM SECOND VERSION - IMPROVED DELETION LOGIC
 def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
     """
     Deletes all documents from Azure AI Search index that match the given sp_id.
@@ -79,52 +80,114 @@ def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
             credential=AzureKeyCredential(Config.SEARCH_KEY)
         )
         
-        # For Azure SDK 11.5.3 - search for documents with this sp_id and delete by ID
-        search_results = search_client.search(search_text="", filter=f"sp_id eq '{sp_id_to_delete}'", select="id")
-        
+        # Get ALL documents with this sp_id (handle pagination)
         documents_to_delete = []
+        search_results = search_client.search(
+            search_text="", 
+            filter=f"sp_id eq '{sp_id_to_delete}'", 
+            select="id",
+            include_total_count=True
+        )
+        
+        # Iterate through all pages
         for result in search_results:
             documents_to_delete.append({"@search.action": "delete", "id": result["id"]})
         
-        if documents_to_delete:
-            # Delete the documents using their IDs
-            delete_result = search_client.upload_documents(documents=documents_to_delete)
-            deleted_count = len([r for r in delete_result if r.succeeded])
-            logger.info(f"Successfully deleted {deleted_count} search documents for sp_id '{sp_id_to_delete}'.")
-        else:
+        if not documents_to_delete:
             logger.info(f"No documents found with sp_id '{sp_id_to_delete}' to delete.")
+            return True
         
-        return True
+        # Delete in batches (Azure Search has limits on batch size)
+        batch_size = 1000  # Azure's maximum
+        success_count = 0
+        
+        for i in range(0, len(documents_to_delete), batch_size):
+            batch = documents_to_delete[i:i + batch_size]
+            delete_result = search_client.upload_documents(documents=batch)
+            
+            # Count successful deletions
+            batch_success = sum(1 for r in delete_result if r.succeeded)
+            success_count += batch_success
+            
+            # Log failures
+            for result in delete_result:
+                if not result.succeeded:
+                    logger.error(f"Failed to delete document '{result.key}': {result.error_message}")
+        
+        logger.info(f"Deleted {success_count}/{len(documents_to_delete)} documents for sp_id '{sp_id_to_delete}'.")
+        
+        # Verify deletion by checking if any documents remain
+        time.sleep(2)  # Brief pause for index to update
+        remaining_results = list(search_client.search(
+            search_text="", 
+            filter=f"sp_id eq '{sp_id_to_delete}'", 
+            select="id",
+            top=1
+        ))
+        
+        if remaining_results:
+            logger.warning(f"Still found {len(remaining_results)} documents after deletion for sp_id '{sp_id_to_delete}'.")
+            return False
+        
+        return success_count > 0
         
     except Exception as e:
         logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
         return False
 
-def _get_user_friendly_validation_message(validation_results):
-    """Convert technical validation results into user-friendly messages"""
-    status = validation_results.get("overall_status", "Unknown")
-    
-    messages = {
-        "Success": "✅ All documents are properly indexed and searchable",
-        "Success (No Documents Processed/Expected)": "✅ No changes needed - everything is up to date",
-        "Partial Success (Missing Indexed Docs)": "⚠️ Some content may not be searchable yet",
-        "Partial Success (Excess Indexed Docs)": "⚠️ Search index has more content than expected",
-        "Failed": "❌ System encountered an error - technical team notified",
-        "Skipped": "⏭️ Validation was not performed due to configuration"
-    }
-    
-    return messages.get(status, f"System status: {status}")
-
-def _get_overall_status(processed_count, failed_count, validation_status):
-    """Determine overall status for non-technical users"""
-    if failed_count > 0:
-        return "⚠️ Partial Success - Some files had issues"
-    elif processed_count == 0:
-        return "✅ No Changes - Everything is up to date"
-    elif validation_status == "Success":
-        return "✅ Complete Success - All files processed perfectly"
-    else:
-        return "⚠️ Completed with Warnings"
+# KEPT FROM SECOND VERSION - UNMAPPED CLEANUP
+def cleanup_unmapped_search_documents():
+    """
+    Clean up any documents in search index that don't have corresponding entries in id_mapping
+    """
+    try:
+        id_mapping = load_mapping() or {}
+        valid_sp_ids = set(id_mapping.keys())
+        
+        search_client = SearchClient(
+            endpoint=Config.SEARCH_ENDPOINT,
+            index_name=Config.SEARCH_INDEX_NAME,
+            credential=AzureKeyCredential(Config.SEARCH_KEY)
+        )
+        
+        # Get all documents in index
+        all_documents = []
+        search_results = search_client.search(
+            search_text="*",
+            select="id, sp_id",
+            include_total_count=True
+        )
+        
+        for result in search_results:
+            sp_id = result.get('sp_id')
+            if sp_id and sp_id not in valid_sp_ids:
+                all_documents.append({"@search.action": "delete", "id": result["id"]})
+        
+        if not all_documents:
+            logger.info("No unmapped documents found in search index.")
+            return True
+        
+        # Delete unmapped documents in batches
+        batch_size = 1000
+        success_count = 0
+        
+        for i in range(0, len(all_documents), batch_size):
+            batch = all_documents[i:i + batch_size]
+            delete_result = search_client.upload_documents(documents=batch)
+            
+            batch_success = sum(1 for r in delete_result if r.succeeded)
+            success_count += batch_success
+            
+            for result in delete_result:
+                if not result.succeeded:
+                    logger.error(f"Failed to delete unmapped document '{result.key}': {result.error_message}")
+        
+        logger.info(f"Deleted {success_count}/{len(all_documents)} unmapped documents from search index.")
+        return success_count > 0
+        
+    except Exception as e:
+        logger.error(f"Failed to clean up unmapped search documents: {e}", exc_info=True)
+        return False
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -144,21 +207,25 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     initialize_local_storage_dirs()
 
     # Step 2: Initialize PostgreSQL tables (will create if not exist) if enabled
-    if Config.POSTGRES_ENABLED:
-        try:
-            #create_tables()
-            # Also create SharePoint sync logs table
-            create_sync_log_table()
-        except Exception as e:
-            logger.error(f"Failed to initialize PostgreSQL tables: {e}", exc_info=True)
-            return func.HttpResponse(f"PostgreSQL Initialization Error: {e}", status_code=500)
-    else:
-        logger.info("PostgreSQL is disabled via configuration. Skipping table creation.")
+    # if Config.POSTGRES_ENABLED:  # Commented out PostgreSQL
+    #     try:
+    #         create_tables()
+    #         # Also create SharePoint sync logs table
+    #         create_sync_log_table()
+    #     except Exception as e:
+    #         logger.error(f"Failed to initialize PostgreSQL tables: {e}", exc_info=True)
+    #         return func.HttpResponse(f"PostgreSQL Initialization Error: {e}", status_code=500)
+    # else:
+    logger.info("PostgreSQL is disabled via configuration. Skipping table creation.")
 
     # Step 3: Ensure Azure AI Search index exists and is up-to-date
     if not create_or_update_search_index():
         logger.error("Failed to create or update search index. Aborting sync.")
         return func.HttpResponse("Failed to create or update search index.", status_code=500)
+
+    # ADDED FROM SECOND VERSION - UNMAPPED CLEANUP BEFORE PROCESSING
+    logger.info("Cleaning up unmapped search documents...")
+    cleanup_unmapped_search_documents()
 
     # Step 4: Obtain Microsoft Graph API token for SharePoint access
     graph_token = get_graph_token()
@@ -229,7 +296,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     newly_processed_files = []
     updated_files = []
 
-    # Step 9: Process deleted items first
+    # Step 9: Process deleted items first (USING IMPROVED DELETION LOGIC FROM SECOND VERSION)
     logger.info(f"Processing {len(fetched_deleted_items)} detected deletions.")
     for item in fetched_deleted_items:
         # Skip folders
@@ -253,19 +320,19 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 except Exception as e:
                     logger.error(f"Error deleting stored file '{file_name_for_storage_deletion}' from Blob Storage: {e}", exc_info=True)
                 
-                # DELETE FROM AZURE AI SEARCH
+                # DELETE FROM AZURE AI SEARCH (USING IMPROVED VERSION)
                 search_deletion_success = delete_documents_from_search_by_sp_id(sp_id_to_delete)
                 if not search_deletion_success:
                     logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}'")
                 
-                if Config.POSTGRES_ENABLED:
-                    try:
-                        #delete_document_from_postgres(sp_id_to_delete)
-                        logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
-                    except Exception as e:
-                        logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
-                else:
-                    logger.info(f"PostgreSQL is disabled. Skipping deletion from PostgreSQL for {sp_id_to_delete}.")
+                # if Config.POSTGRES_ENABLED:  # Commented out PostgreSQL
+                #     try:
+                #         delete_document_from_postgres(sp_id_to_delete)
+                #         logger.info(f"Successfully deleted document {sp_id_to_delete} from PostgreSQL.")
+                #     except Exception as e:
+                #         logger.error(f"Error deleting document {sp_id_to_delete} from PostgreSQL: {e}", exc_info=True)
+                # else:
+                logger.info(f"PostgreSQL is disabled. Skipping deletion from PostgreSQL for {sp_id_to_delete}.")
                 
                 # Log successful deletion only if storage deletion succeeded
                 log_sync_operation(sp_id_to_delete, True, 200, f"Successfully deleted file: {name_of_deleted_item}. Search deletion: {'Success' if search_deletion_success else 'Failed'}")
@@ -278,7 +345,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             logger.info(f"Deleted item '{name_of_deleted_item}' (ID: {sp_id_to_delete}) not found in ID mapping. Skipping physical deletion.")
             log_sync_operation(sp_id_to_delete, False, 404, f"Deleted item not found in mapping: {name_of_deleted_item}")
 
-    # Step 10: Process new or modified items
+    # Step 10: Process new or modified items (KEPT FROM FIRST VERSION)
     logger.info(f"Processing {len(fetched_changed_items)} new/updated items retrieved from SharePoint delta feed.")
     for item in fetched_changed_items:
         sp_id = item.get("id")
@@ -488,38 +555,29 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
         validation_results["errors"] = [f"Validation process encountered an error: {e}"]
 
-    # Step 13: Prepare and return the comprehensive summary report
-    total_failed = skipped_by_filter_count + failed_download_count + failed_processing_step_count
-    overall_status = _get_overall_status(processed_successfully_count, total_failed, validation_results.get("overall_status", "Unknown"))
-    
+    # Step 13: Prepare and return the comprehensive summary report (RETURNING OLD FORMAT)
     summary = {
-        "report_date": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "overall_status": overall_status,
-        "summary": {
-            "total_files_processed_this_run": processed_successfully_count,
-            "new_files_added": len(newly_processed_files),
-            "existing_files_updated": len(updated_files),
-            "files_failed_processing": total_failed,
-            "files_removed_from_system": len(deleted_sp_ids_summary),
-            "total_files_now_in_system": len(id_mapping)
+        "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
+        "total_items_retrieved_from_sharepoint": total_files_retrieved,
+        "processed_successfully_count": processed_successfully_count,
+        "skipped_summary": {
+            "total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
+            "skipped_by_filter_count": skipped_by_filter_count,
+            "skipped_by_filter_names": skipped_by_filter_names,
+            "failed_download_count": failed_download_count,
+            "failed_download_names": failed_download_names,
+            "failed_processing_step_count": failed_processing_step_count,
+            "failed_processing_step_names": failed_processing_step_names
         },
-        "search_index_health": {
-            "status": _get_user_friendly_validation_message(validation_results),
-            "searchable_content_pieces": validation_results.get("total_indexed_search_documents", 0),
-            "expected_content_pieces": validation_results.get("total_expected_source_sections", 0),
-            "health_status": "✅ Perfect" if validation_results.get("total_indexed_search_documents", 0) == validation_results.get("total_expected_source_sections", 0) else "⚠️ Needs Attention"
-        },
-        "details": {
-            "successfully_processed_files": [f["name"] for f in newly_processed_files + updated_files],
-            "files_that_failed_processing": failed_download_names + failed_processing_step_names,
-            "files_removed": deleted_sp_ids_summary
-        }
+        "deleted_ids": deleted_sp_ids_summary,
+        "final_id_mapping_size": len(id_mapping),
+        "validation_results": validation_results  # This includes all the detailed validation data
     }
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
     log_memory_usage("end_of_function")
 
-    # if Config.POSTGRES_ENABLED:
+    # if Config.POSTGRES_ENABLED:  # Commented out PostgreSQL
     #     close_pg_connection()
 
     return func.HttpResponse(json.dumps(summary, indent=2), mimetype="application/json", status_code=200)
