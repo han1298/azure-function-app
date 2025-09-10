@@ -41,7 +41,6 @@ def validate_indexing(
         "total_indexed_search_documents": 0,
         "total_expected_source_sections": 0,
         "total_indexed_tables_overall": 0,
-        "total_indexed_text_sections_overall": 0,
         "recently_processed_files": {
             "new_files": newly_processed_files or [],
             "updated_files": updated_files or [],
@@ -135,7 +134,7 @@ def validate_indexing(
 
                 if expected_sections == 0:
                     doc_val = {"file_id": base_name, "expected_sections": 0, "actual_indexed_sections": 0,
-                               "indexed_tables": 0, "indexed_text_sections": 0, "status": "Match (No expected sections)"}
+                               "indexed_tables": 0, "status": "Match (No expected sections)"}
                     validation_summary["document_validations"].append(doc_val)
                     logger.info(f"No expected sections for '{base_name}', status Match")
                     continue
@@ -214,7 +213,6 @@ def validate_indexing(
                                 indexed_tables += 1
 
                 validation_summary["total_indexed_tables_overall"] += indexed_tables
-                validation_summary["total_indexed_text_sections_overall"] += indexed_text_sections
 
                 # Special handling for recently processed files
                 status = "Mismatch"
@@ -240,7 +238,6 @@ def validate_indexing(
                     "expected_sections": expected_sections,
                     "actual_indexed_sections": actual_sections,
                     "indexed_tables": indexed_tables,
-                    "indexed_text_sections": indexed_text_sections,
                     "status": status
                 })
                 logger.info(f"Validation for '{base_name}': Expected {expected_sections}, Actual {actual_sections}, Status {status}")
