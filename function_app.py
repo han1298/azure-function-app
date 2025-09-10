@@ -135,8 +135,8 @@ def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
         logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
         return False
 
-# KEPT FROM SECOND VERSION - UNMAPPED CLEANUP
-def cleanup_unmapped_search_documents():
+# KEPT FROM SECOND VERSION - ORPHAN CLEANUP
+def cleanup_orphaned_search_documents():
     """
     Clean up any documents in search index that don't have corresponding entries in id_mapping
     """
@@ -164,10 +164,10 @@ def cleanup_unmapped_search_documents():
                 all_documents.append({"@search.action": "delete", "id": result["id"]})
         
         if not all_documents:
-            logger.info("No unmapped documents found in search index.")
+            logger.info("No orphaned documents found in search index.")
             return True
         
-        # Delete unmapped documents in batches
+        # Delete orphaned documents in batches
         batch_size = 1000
         success_count = 0
         
@@ -180,14 +180,42 @@ def cleanup_unmapped_search_documents():
             
             for result in delete_result:
                 if not result.succeeded:
-                    logger.error(f"Failed to delete unmapped document '{result.key}': {result.error_message}")
+                    logger.error(f"Failed to delete orphaned document '{result.key}': {result.error_message}")
         
-        logger.info(f"Deleted {success_count}/{len(all_documents)} unmapped documents from search index.")
+        logger.info(f"Deleted {success_count}/{len(all_documents)} orphaned documents from search index.")
         return success_count > 0
         
     except Exception as e:
-        logger.error(f"Failed to clean up unmapped search documents: {e}", exc_info=True)
+        logger.error(f"Failed to clean up orphaned search documents: {e}", exc_info=True)
         return False
+
+# KEPT FROM FIRST VERSION - USER-FRIENDLY MESSAGES
+def _get_user_friendly_validation_message(validation_results):
+    """Convert technical validation results into user-friendly messages"""
+    status = validation_results.get("overall_status", "Unknown")
+    
+    messages = {
+        "Success": "✅ All documents are properly indexed and searchable",
+        "Success (No Documents Processed/Expected)": "✅ No changes needed - everything is up to date",
+        "Partial Success (Missing Indexed Docs)": "⚠️ Some content may not be searchable yet",
+        "Partial Success (Excess Indexed Docs)": "⚠️ Search index has more content than expected",
+        "Failed": "❌ System encountered an error - technical team notified",
+        "Skipped": "⏭️ Validation was not performed due to configuration"
+    }
+    
+    return messages.get(status, f"System status: {status}")
+
+# KEPT FROM FIRST VERSION - OVERALL STATUS
+def _get_overall_status(processed_count, failed_count, validation_status):
+    """Determine overall status for non-technical users"""
+    if failed_count > 0:
+        return "⚠️ Partial Success - Some files had issues"
+    elif processed_count == 0:
+        return "✅ No Changes - Everything is up to date"
+    elif validation_status == "Success":
+        return "✅ Complete Success - All files processed perfectly"
+    else:
+        return "⚠️ Completed with Warnings"
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -223,9 +251,9 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.error("Failed to create or update search index. Aborting sync.")
         return func.HttpResponse("Failed to create or update search index.", status_code=500)
 
-    # ADDED FROM SECOND VERSION - UNMAPPED CLEANUP BEFORE PROCESSING
-    logger.info("Cleaning up unmapped search documents...")
-    cleanup_unmapped_search_documents()
+    # ADDED FROM SECOND VERSION - ORPHAN CLEANUP BEFORE PROCESSING
+    logger.info("Cleaning up orphaned search documents...")
+    cleanup_orphaned_search_documents()
 
     # Step 4: Obtain Microsoft Graph API token for SharePoint access
     graph_token = get_graph_token()
@@ -555,11 +583,20 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
         validation_results["errors"] = [f"Validation process encountered an error: {e}"]
 
-    # Step 13: Prepare and return the comprehensive summary report (RETURNING OLD FORMAT)
+    # Step 13: Prepare and return the comprehensive summary report
+    total_failed = skipped_by_filter_count + failed_download_count + failed_processing_step_count
+    
     summary = {
-        "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
-        "total_items_retrieved_from_sharepoint": total_files_retrieved,
-        "processed_successfully_count": processed_successfully_count,
+        "report_date": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "overall_status": _get_overall_status(processed_successfully_count, total_failed, validation_results.get("overall_status", "Unknown")),
+        "summary": {
+            "total_files_processed_this_run": processed_successfully_count,
+            "new_files_added": len(newly_processed_files),
+            "existing_files_updated": len(updated_files),
+            "files_failed_processing": total_failed,
+            "files_removed_from_system": len(deleted_sp_ids_summary),
+            "total_files_now_in_system": len(id_mapping)
+        },
         "skipped_summary": {
             "total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
             "skipped_by_filter_count": skipped_by_filter_count,
@@ -571,7 +608,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         },
         "deleted_ids": deleted_sp_ids_summary,
         "final_id_mapping_size": len(id_mapping),
-        "validation_results": validation_results  # This includes all the detailed validation data
+        "validation_results": validation_results
     }
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
