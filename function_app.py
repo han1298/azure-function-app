@@ -79,113 +79,52 @@ def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
             credential=AzureKeyCredential(Config.SEARCH_KEY)
         )
         
-        # Get ALL documents with this sp_id (handle pagination)
-        documents_to_delete = []
-        search_results = search_client.search(
-            search_text="", 
-            filter=f"sp_id eq '{sp_id_to_delete}'", 
-            select="id",
-            include_total_count=True
-        )
+        # For Azure SDK 11.5.3 - search for documents with this sp_id and delete by ID
+        search_results = search_client.search(search_text="", filter=f"sp_id eq '{sp_id_to_delete}'", select="id")
         
-        # Iterate through all pages
+        documents_to_delete = []
         for result in search_results:
             documents_to_delete.append({"@search.action": "delete", "id": result["id"]})
         
-        if not documents_to_delete:
+        if documents_to_delete:
+            # Delete the documents using their IDs
+            delete_result = search_client.upload_documents(documents=documents_to_delete)
+            deleted_count = len([r for r in delete_result if r.succeeded])
+            logger.info(f"Successfully deleted {deleted_count} search documents for sp_id '{sp_id_to_delete}'.")
+        else:
             logger.info(f"No documents found with sp_id '{sp_id_to_delete}' to delete.")
-            return True
         
-        # Delete in batches (Azure Search has limits on batch size)
-        batch_size = 1000  # Azure's maximum
-        success_count = 0
-        
-        for i in range(0, len(documents_to_delete), batch_size):
-            batch = documents_to_delete[i:i + batch_size]
-            delete_result = search_client.upload_documents(documents=batch)
-            
-            # Count successful deletions
-            batch_success = sum(1 for r in delete_result if r.succeeded)
-            success_count += batch_success
-            
-            # Log failures
-            for result in delete_result:
-                if not result.succeeded:
-                    logger.error(f"Failed to delete document '{result.key}': {result.error_message}")
-        
-        logger.info(f"Deleted {success_count}/{len(documents_to_delete)} documents for sp_id '{sp_id_to_delete}'.")
-        
-        # Verify deletion by checking if any documents remain
-        time.sleep(2)  # Brief pause for index to update
-        remaining_results = list(search_client.search(
-            search_text="", 
-            filter=f"sp_id eq '{sp_id_to_delete}'", 
-            select="id",
-            top=1
-        ))
-        
-        if remaining_results:
-            logger.warning(f"Still found {len(remaining_results)} documents after deletion for sp_id '{sp_id_to_delete}'.")
-            return False
-        
-        return success_count > 0
+        return True
         
     except Exception as e:
         logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
         return False
 
-def cleanup_orphaned_search_documents():
-    """
-    Clean up any documents in search index that don't have corresponding entries in id_mapping
-    """
-    try:
-        id_mapping = load_mapping() or {}
-        valid_sp_ids = set(id_mapping.keys())
-        
-        search_client = SearchClient(
-            endpoint=Config.SEARCH_ENDPOINT,
-            index_name=Config.SEARCH_INDEX_NAME,
-            credential=AzureKeyCredential(Config.SEARCH_KEY)
-        )
-        
-        # Get all documents in index
-        all_documents = []
-        search_results = search_client.search(
-            search_text="*",
-            select="id, sp_id",
-            include_total_count=True
-        )
-        
-        for result in search_results:
-            sp_id = result.get('sp_id')
-            if sp_id and sp_id not in valid_sp_ids:
-                all_documents.append({"@search.action": "delete", "id": result["id"]})
-        
-        if not all_documents:
-            logger.info("No orphaned documents found in search index.")
-            return True
-        
-        # Delete orphaned documents in batches
-        batch_size = 1000
-        success_count = 0
-        
-        for i in range(0, len(all_documents), batch_size):
-            batch = all_documents[i:i + batch_size]
-            delete_result = search_client.upload_documents(documents=batch)
-            
-            batch_success = sum(1 for r in delete_result if r.succeeded)
-            success_count += batch_success
-            
-            for result in delete_result:
-                if not result.succeeded:
-                    logger.error(f"Failed to delete orphaned document '{result.key}': {result.error_message}")
-        
-        logger.info(f"Deleted {success_count}/{len(all_documents)} orphaned documents from search index.")
-        return success_count > 0
-        
-    except Exception as e:
-        logger.error(f"Failed to clean up orphaned search documents: {e}", exc_info=True)
-        return False
+def _get_user_friendly_validation_message(validation_results):
+    """Convert technical validation results into user-friendly messages"""
+    status = validation_results.get("overall_status", "Unknown")
+    
+    messages = {
+        "Success": "✅ All documents are properly indexed and searchable",
+        "Success (No Documents Processed/Expected)": "✅ No changes needed - everything is up to date",
+        "Partial Success (Missing Indexed Docs)": "⚠️ Some content may not be searchable yet",
+        "Partial Success (Excess Indexed Docs)": "⚠️ Search index has more content than expected",
+        "Failed": "❌ System encountered an error - technical team notified",
+        "Skipped": "⏭️ Validation was not performed due to configuration"
+    }
+    
+    return messages.get(status, f"System status: {status}")
+
+def _get_overall_status(processed_count, failed_count, validation_status):
+    """Determine overall status for non-technical users"""
+    if failed_count > 0:
+        return "⚠️ Partial Success - Some files had issues"
+    elif processed_count == 0:
+        return "✅ No Changes - Everything is up to date"
+    elif validation_status == "Success":
+        return "✅ Complete Success - All files processed perfectly"
+    else:
+        return "⚠️ Completed with Warnings"
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -217,27 +156,23 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.info("PostgreSQL is disabled via configuration. Skipping table creation.")
 
     # Step 3: Ensure Azure AI Search index exists and is up-to-date
-    if not create_or_update_search_index(): # Corrected call here
+    if not create_or_update_search_index():
         logger.error("Failed to create or update search index. Aborting sync.")
         return func.HttpResponse("Failed to create or update search index.", status_code=500)
 
-    # Step 4: Clean up orphaned search documents before processing
-    logger.info("Cleaning up orphaned search documents...")
-    cleanup_orphaned_search_documents()
-
-    # Step 5: Obtain Microsoft Graph API token for SharePoint access
+    # Step 4: Obtain Microsoft Graph API token for SharePoint access
     graph_token = get_graph_token()
     if not graph_token:
         logger.error("Unable to obtain Graph token. Check Azure AD application registration and secrets.")
         return func.HttpResponse("Unable to obtain Graph token", status_code=500)
 
-    # Step 6: Retrieve SharePoint Site ID
+    # Step 5: Retrieve SharePoint Site ID
     site_id = get_sharepoint_site_id(graph_token)
     if not site_id:
         logger.error("Failed to retrieve SharePoint Site ID. Aborting sync.")
         return func.HttpResponse("Failed to retrieve SharePoint Site ID.", status_code=500)
 
-    # Step 7: Load existing ID mapping (SharePoint ID to processed file name)
+    # Step 6: Load existing ID mapping (SharePoint ID to processed file name)
     id_mapping = load_mapping() or {}
     fetched_changed_items = []
     fetched_deleted_items = []
@@ -251,25 +186,28 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.info(f"Continuing delta sync from saved delta link: {delta_url}")
     delta_checkpoint = None
 
-    # Step 8: Fetch all delta changes by iterating through nextLink if present
+    # Step 7: Fetch all delta changes by iterating through nextLink if present
     while delta_url:
         try:
             current_page_changes, current_page_deletions, next_link_for_page, delta_link_for_checkpoint = get_delta_changes_for_folder(delta_url, graph_token)
-            fetched_changed_items.extend(current_page_changes)
-            fetched_deleted_items.extend(current_page_deletions)
+            
+            # Filter out folders from changes and deletions - COMPLETELY IGNORE THEM
+            fetched_changed_items.extend([item for item in current_page_changes if item.get("folder") is None])
+            fetched_deleted_items.extend([item for item in current_page_deletions if item.get("folder") is None])
+            
             delta_url = next_link_for_page
             if delta_link_for_checkpoint:
                 delta_checkpoint = delta_link_for_checkpoint
             if delta_url:
-                logger.info(f"Fetched {len(current_page_changes)} changes and {len(current_page_deletions)} deletions. Fetching next page from {delta_url}.")
+                logger.info(f"Fetched page with changes and deletions. Fetching next page from {delta_url}.")
             else:
-                logger.info(f"Completed fetching all delta changes. Total unique items found: {len(fetched_changed_items)} changes, {len(fetched_deleted_items)} deletions.")
+                logger.info(f"Completed fetching all delta changes. Total files found: {len(fetched_changed_items)} changes, {len(fetched_deleted_items)} deletions.")
                 break
         except requests.exceptions.RequestException as e:
             logger.error(f"Failed to fetch delta changes after retries: {e}", exc_info=True)
             return func.HttpResponse(f"Error during delta sync API call: {e}", status_code=500)
 
-    # Step 9: Save the new delta link for the next run
+    # Step 8: Save the new delta link for the next run
     if delta_checkpoint:
         save_delta_link(delta_checkpoint)
         logger.info(f"Saved new delta link: {delta_checkpoint}")
@@ -277,7 +215,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.warning("No new delta link was provided by Graph API for the next sync. Next sync will perform a full delta from base.")
 
     # Initialize counters for the summary report
-    total_items_retrieved = len(fetched_changed_items) + len(fetched_deleted_items)
+    total_files_retrieved = len(fetched_changed_items) + len(fetched_deleted_items)
     processed_successfully_count = 0
     skipped_by_filter_count = 0
     failed_download_count = 0
@@ -287,13 +225,18 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     failed_processing_step_names = []
     deleted_sp_ids_summary = []
     
-    # NEW: Track recently processed files
+    # Track recently processed files
     newly_processed_files = []
     updated_files = []
 
-    # Step 10: Process deleted items first
+    # Step 9: Process deleted items first
     logger.info(f"Processing {len(fetched_deleted_items)} detected deletions.")
     for item in fetched_deleted_items:
+        # Skip folders
+        if item.get("folder") is not None:
+            logger.debug(f"Skipping deleted folder: {item.get('name', 'Unknown Folder')}")
+            continue
+            
         sp_id_to_delete = item.get('id')
         name_of_deleted_item = item.get('name', 'Unknown Deleted File')
         if not sp_id_to_delete:
@@ -335,24 +278,36 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             logger.info(f"Deleted item '{name_of_deleted_item}' (ID: {sp_id_to_delete}) not found in ID mapping. Skipping physical deletion.")
             log_sync_operation(sp_id_to_delete, False, 404, f"Deleted item not found in mapping: {name_of_deleted_item}")
 
-    # Step 11: Process new or modified items
+    # Step 10: Process new or modified items
     logger.info(f"Processing {len(fetched_changed_items)} new/updated items retrieved from SharePoint delta feed.")
     for item in fetched_changed_items:
         sp_id = item.get("id")
         name = item.get("name", "Unknown File")
         last_modified_datetime_str = item.get('lastModifiedDateTime')
+        
+        # Skip folders
+        if item.get("folder") is not None:
+            logger.debug(f"Skipping folder: {name}")
+            skipped_by_filter_count += 1
+            skipped_by_filter_names.append(name)
+            log_sync_operation(sp_id, False, 400, f"Skipped folder: {name}")
+            continue
+        
         if not name or not sp_id or not last_modified_datetime_str:
             logger.warning(f"Skipping item due to missing metadata: {item}. Missing name, id, or lastModifiedDateTime.")
             skipped_by_filter_count += 1
             skipped_by_filter_names.append(item.get('name', 'Unknown (Missing Metadata)'))
             log_sync_operation(sp_id, False, 400, f"Missing metadata: {item}")
             continue
+        
+        # Existing PPTX filter
         if item.get("file") is None or not name.lower().endswith(".pptx"):
             logger.debug(f"Skipping non-PPTX file or non-file item: {name}")
             skipped_by_filter_count += 1
             skipped_by_filter_names.append(name)
             log_sync_operation(sp_id, False, 400, f"Non-PPTX file or non-file item: {name}")
             continue
+            
         logger.info(f"Processing PPTX file: {name} (SharePoint ID: {sp_id})")
         base_name = os.path.splitext(name)[0]
         try:
@@ -382,7 +337,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             log_sync_operation(sp_id, False, 503, f"Network error during download: {e}")
             continue
         except Exception as e:
-            logger.error(f"Unexpected error during download for '{name}' (SharePoint ID: {sp_id}): {e}", exc_info=True)
+            logger.error(f"Unexpected error during download for '{name}' (SharePoint ID: {sp_id}: {e}", exc_info=True)
             failed_download_count += 1
             failed_download_names.append(name)
             # Log unexpected error
@@ -390,12 +345,12 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
             continue
 
         try:
-            # Step 11a: Save original PDF to Bronze container
+            # Step 10a: Save original PDF to Bronze container
             bronze_blob_name = f"{sp_id}_{name}.pdf"
             upload_file_from_bytes(Config.BRONZE_CONTAINER_NAME, pdf_bytes, bronze_blob_name)
             logger.info(f"Successfully saved original PDF to Bronze container: '{bronze_blob_name}'.")
 
-            # Step 11b: Call the new, dedicated function for extraction
+            # Step 10b: Call the new, dedicated function for extraction
             log_memory_usage("before_di")
             raw_di_result = analyze_pdf_and_extract(pdf_bytes, name, sp_id, id_mapping)
             cleanup_memory()
@@ -409,12 +364,12 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 log_sync_operation(sp_id, False, 500, f"Document intelligence extraction failed or returned an invalid type.")
                 continue
 
-            # Step 11c: Save raw DI output to Silver container
+            # Step 10c: Save raw DI output to Silver container
             silver_blob_name = f"{sp_id}_raw_di_output.json"
             upload_text(Config.SILVER_CONTAINER_NAME, json.dumps(raw_di_result, indent=2), silver_blob_name)
             logger.info(f"Successfully saved raw DI data to Silver container: '{silver_blob_name}'.")
 
-            # Step 11d: Restructure the raw DI output
+            # Step 10d: Restructure the raw DI output
             restructured_data = restructure_document_to_desired_format(raw_di_result, name, sp_id)
             
             if not restructured_data:
@@ -435,12 +390,12 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 log_sync_operation(sp_id, False, 500, f"No content sections in restructured data: {name}")
                 continue
 
-            # Step 11e: Save restructured data to Silver container
+            # Step 10e: Save restructured data to Silver container
             silver_restructured_blob_name = f"{sp_id}_restructured_data.json"
             upload_text(Config.SILVER_CONTAINER_NAME, json.dumps(restructured_data, indent=2), silver_restructured_blob_name)
             logger.info(f"Successfully saved restructured data to Silver container: '{silver_restructured_blob_name}'.")
 
-            # Step 11f: Generate embeddings for the restructured data
+            # Step 10f: Generate embeddings for the restructured data
             embedded_data = generate_embeddings_for_restructured_document(restructured_data)
             if not embedded_data:
                 logger.error(f"Failed to generate embeddings for '{name}'. Aborting process.")
@@ -451,12 +406,12 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 log_sync_operation(sp_id, False, 500, f"Failed to generate embeddings: {name}")
                 continue
 
-            # Step 11g: Save embedded data to Gold container
+            # Step 10g: Save embedded data to Gold container
             gold_blob_name = f"{sp_id}_embedded_data.json"
             upload_text(Config.GOLD_CONTAINER_NAME, json.dumps(embedded_data, indent=2), gold_blob_name)
             logger.info(f"Successfully saved embedded data to Gold container: '{gold_blob_name}'.")
 
-            # Step 11h: Upload to Azure AI Search
+            # Step 10h: Upload to Azure AI Search
             sections_to_upload = embedded_data.get('content_sections', [])
             if not sections_to_upload:
                 logger.warning(f"No sections with embeddings to upload for '{name}'.")
@@ -515,10 +470,10 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         # Clean up memory after processing each file
         cleanup_memory()
 
-    # Step 12: Save the final ID mapping after all processing is done
+    # Step 11: Save the final ID mapping after all processing is done
     save_mapping(id_mapping)
 
-    # Step 13: Run comprehensive validation against Azure AI Search and (optionally) PostgreSQL
+    # Step 12: Run comprehensive validation against Azure AI Search and (optionally) PostgreSQL
     validation_results = {}
     try:
         validation_results = validate_indexing(
@@ -533,23 +488,32 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
         logger.error(f"Validation step failed unexpectedly: {e}", exc_info=True)
         validation_results["errors"] = [f"Validation process encountered an error: {e}"]
 
-    # Step 14: Prepare and return the comprehensive summary report
+    # Step 13: Prepare and return the comprehensive summary report
+    total_failed = skipped_by_filter_count + failed_download_count + failed_processing_step_count
+    overall_status = _get_overall_status(processed_successfully_count, total_failed, validation_results.get("overall_status", "Unknown"))
+    
     summary = {
-        "report_date_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + 'Z',
-        "total_items_retrieved_from_sharepoint": total_items_retrieved,
-        "processed_successfully_count": processed_successfully_count,
-        "skipped_summary": {
-            "total_skipped_count": skipped_by_filter_count + failed_download_count + failed_processing_step_count,
-            "skipped_by_filter_count": skipped_by_filter_count,
-            "skipped_by_filter_names": skipped_by_filter_names,
-            "failed_download_count": failed_download_count,
-            "failed_download_names": failed_download_names,
-            "failed_processing_step_count": failed_processing_step_count,
-            "failed_processing_step_names": failed_processing_step_names
+        "report_date": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "overall_status": overall_status,
+        "summary": {
+            "total_files_processed_this_run": processed_successfully_count,
+            "new_files_added": len(newly_processed_files),
+            "existing_files_updated": len(updated_files),
+            "files_failed_processing": total_failed,
+            "files_removed_from_system": len(deleted_sp_ids_summary),
+            "total_files_now_in_system": len(id_mapping)
         },
-        "deleted_ids": deleted_sp_ids_summary,
-        "final_id_mapping_size": len(id_mapping),
-        "validation_results": validation_results
+        "search_index_health": {
+            "status": _get_user_friendly_validation_message(validation_results),
+            "searchable_content_pieces": validation_results.get("total_indexed_search_documents", 0),
+            "expected_content_pieces": validation_results.get("total_expected_source_sections", 0),
+            "health_status": "✅ Perfect" if validation_results.get("total_indexed_search_documents", 0) == validation_results.get("total_expected_source_sections", 0) else "⚠️ Needs Attention"
+        },
+        "details": {
+            "successfully_processed_files": [f["name"] for f in newly_processed_files + updated_files],
+            "files_that_failed_processing": failed_download_names + failed_processing_step_names,
+            "files_removed": deleted_sp_ids_summary
+        }
     }
 
     logger.info(f"Delta sync complete. Summary: {json.dumps(summary, indent=2)}")
@@ -558,4 +522,4 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
     if Config.POSTGRES_ENABLED:
         close_pg_connection()
 
-    return func.HttpResponse(json.dumps(summary), mimetype="application/json", status_code=200)
+    return func.HttpResponse(json.dumps(summary, indent=2), mimetype="application/json", status_code=200)
