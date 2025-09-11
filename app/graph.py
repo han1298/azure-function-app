@@ -64,7 +64,7 @@ def get_sharepoint_site_id(graph_token: str) -> Optional[str]:
             logger.error("Site ID not found in the response from Graph API.")
             return None
     except requests.exceptions.HTTPError as http_err:
-        logger.error(f"HTTP error occurred while getting site ID: {http_err.response.statuscode} - {http_err.response.text}", exc_info=True)
+        logger.error(f"HTTP error occurred while getting site ID: {http_err.response.status_code} - {http_err.response.text}", exc_info=True)
     except Exception as e:
         logger.error(f"An unexpected error occurred while getting site ID: {e}", exc_info=True)
     return None

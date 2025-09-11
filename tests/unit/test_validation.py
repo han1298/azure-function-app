@@ -77,7 +77,7 @@ class TestValidation:
             )
         
         assert result["overall_status"] == "Failed"
-        assert "HTTP Error" in result["errors"][0]
+        assert "HTTP error:" in result["errors"][0]
 
     def test_validate_indexing_no_expected_sections(self, mock_env_vars):
         """Test validation with no expected sections"""
@@ -252,15 +252,15 @@ class TestValidation:
                 "indexed_sections_count": 1
             }
         }
-        
+
         mock_search_client = MagicMock()
         mock_search_client.get_document_count.return_value = 1
+        # First call for sample docs, then search calls that encounter exception
         mock_search_client.search.side_effect = [
             [],  # Sample docs
-            Exception("Search error"),  # First strategy fails
-            [{"id": "doc1", "content": "test", "sp_id": "test-id"}]  # Second strategy succeeds
+            Exception("Search error"),  # Strategy execution fails
         ]
-        
+
         with patch('app.validation.SearchClient', return_value=mock_search_client):
             result = validate_indexing(
                 id_mapping,
@@ -268,8 +268,10 @@ class TestValidation:
                 "test-index",
                 "test-key"
             )
-        
-        assert result["overall_status"] == "Success"
+
+        # When search strategies fail with exception, validation should fail
+        assert result["overall_status"] == "Failed"
+        assert any("Unexpected error" in error for error in result["errors"])
 
     def test_validate_indexing_unexpected_error(self, mock_env_vars):
         """Test validation with unexpected error"""

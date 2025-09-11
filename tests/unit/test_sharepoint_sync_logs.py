@@ -12,7 +12,10 @@ class TestSharePointSyncLogs:
 
     def test_get_db_connection_success(self, mock_env_vars):
         """Test successful database connection"""
-        with patch('app.sharepoint_sync_logs.psycopg2.connect') as mock_connect:
+        with patch('app.sharepoint_sync_logs.is_postgres_enabled', return_value=True), \
+             patch('app.sharepoint_sync_logs.Config', None), \
+             patch('app.sharepoint_sync_logs.app_pg_connection', None), \
+             patch('app.sharepoint_sync_logs.psycopg2.connect') as mock_connect:
             mock_connection = MagicMock()
             mock_connect.return_value = mock_connection
             
@@ -29,12 +32,13 @@ class TestSharePointSyncLogs:
 
     def test_create_sync_log_table_success(self, mock_env_vars):
         """Test successful table creation"""
-        with patch('os.getenv', return_value="true"), \
+        with patch('app.sharepoint_sync_logs.is_postgres_enabled', return_value=True), \
              patch('app.sharepoint_sync_logs.get_db_connection') as mock_get_conn:
             
             mock_connection = MagicMock()
             mock_cursor = MagicMock()
             mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+            mock_connection.closed = False
             mock_get_conn.return_value = mock_connection
             
             create_sync_log_table()
@@ -51,13 +55,14 @@ class TestSharePointSyncLogs:
 
     def test_log_sync_operation_success(self, mock_env_vars):
         """Test successful sync operation logging"""
-        with patch('os.getenv', return_value="true"), \
-             patch('app.sharepoint_sync_logs.create_sync_log_table'), \
+        with patch('app.sharepoint_sync_logs.is_postgres_enabled', return_value=True), \
+             patch('app.sharepoint_sync_logs.create_sync_log_table', return_value=True), \
              patch('app.sharepoint_sync_logs.get_db_connection') as mock_get_conn:
             
             mock_connection = MagicMock()
             mock_cursor = MagicMock()
             mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+            mock_connection.closed = False
             mock_get_conn.return_value = mock_connection
             
             log_sync_operation("test-id", True, 200, "Success")
@@ -68,13 +73,14 @@ class TestSharePointSyncLogs:
 
     def test_log_sync_operation_with_minimal_params(self, mock_env_vars):
         """Test sync operation logging with minimal parameters"""
-        with patch('os.getenv', return_value="true"), \
-             patch('app.sharepoint_sync_logs.create_sync_log_table'), \
+        with patch('app.sharepoint_sync_logs.is_postgres_enabled', return_value=True), \
+             patch('app.sharepoint_sync_logs.create_sync_log_table', return_value=True), \
              patch('app.sharepoint_sync_logs.get_db_connection') as mock_get_conn:
             
             mock_connection = MagicMock()
             mock_cursor = MagicMock()
             mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+            mock_connection.closed = False
             mock_get_conn.return_value = mock_connection
             
             log_sync_operation("test-id", False)

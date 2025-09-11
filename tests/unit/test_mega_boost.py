@@ -172,14 +172,6 @@ class TestMegaBoost:
             # The function returns a default structure instead of None on error
             assert result is not None
 
-    def test_postgres_edge_cases(self):
-        """Test postgres edge cases"""
-        from app.postgres_db import get_pg_connection
-        
-        with patch('app.postgres_db.Config.POSTGRES_ENABLED', False):
-            result = get_pg_connection()
-            assert result is None
-
     def test_all_error_paths(self):
         """Test error handling paths"""
         from app.storage import _get_blob_service_client
@@ -215,7 +207,6 @@ class TestMegaBoost:
         import app.graph
         import app.indexing
         import app.mapping
-        import app.postgres_db
         import app.restructuring
         import app.sharepoint_sync_logs
         import app.state_management
@@ -230,7 +221,6 @@ class TestMegaBoost:
         assert app.graph is not None
         assert app.indexing is not None
         assert app.mapping is not None
-        assert app.postgres_db is not None
         assert app.restructuring is not None
         assert app.sharepoint_sync_logs is not None
         assert app.state_management is not None
