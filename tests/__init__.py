@@ -1,1 +1,1 @@
-# Tests package initialization file
+# Unit tests package initialization file
