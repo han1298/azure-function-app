@@ -64,3 +64,4 @@ tenacity==8.4.2
 psycopg2-binary==2.9.9
 pytest
 pytest-cov
+coverage
