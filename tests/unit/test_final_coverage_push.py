@@ -192,7 +192,7 @@ class TestFinalCoveragePush(unittest.TestCase):
         from app.storage import initialize_local_storage_dirs, upload_file_from_bytes
         
         # Test local storage initialization
-        with patch('os.makedirs') as mock_makedirs:
+        with patch('app.storage.os.makedirs') as mock_makedirs:
             initialize_local_storage_dirs()
             # Should create directories
             assert mock_makedirs.called
