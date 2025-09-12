@@ -167,6 +167,22 @@ class TestStorage(unittest.TestCase):
         # The function succeeds even with invalid path, so we check it returns True
         self.assertTrue(result)
 
+    @patch('app.storage.Config')
+    def test_upload_file_from_bytes_local_save_exception(self, mock_config):
+        """Test file upload with local save exception"""
+        from app.storage import upload_file_from_bytes
+        
+        mock_config.LOCAL_MODE = True
+        mock_config.LOCAL_DATA_DIR = '/invalid/readonly/path'  # This will cause an exception
+        
+        # Mock open to raise an exception
+        with patch('builtins.open', side_effect=OSError("Permission denied")):
+            test_bytes = b"test content"
+            result = upload_file_from_bytes('test_container', test_bytes, 'test_blob.txt')
+            
+            # Should return False when local save fails
+            self.assertFalse(result)
+
     @patch('app.storage._get_blob_service_client')
     @patch('app.storage.Config')
     def test_upload_file_from_bytes_azure_success(self, mock_config, mock_get_client):
@@ -184,7 +200,149 @@ class TestStorage(unittest.TestCase):
         
         self.assertTrue(result)
         mock_blob_client.upload_blob.assert_called_once_with(test_bytes, overwrite=True)
+
+    @patch('app.storage.Config')
+    def test_upload_text_local_save_exception(self, mock_config):
+        """Test text upload with local save exception"""
+        from app.storage import upload_text
         
+        mock_config.LOCAL_MODE = True
+        mock_config.LOCAL_DATA_DIR = '/invalid/readonly/path'
+        
+        # Mock open to raise an exception
+        with patch('builtins.open', side_effect=OSError("Permission denied")):
+            result = upload_text('test_container', 'test content', 'test.txt')
+            
+            # Should return False when local save fails
+            self.assertFalse(result)
+
+    @patch('app.storage._get_blob_service_client')
+    @patch('app.storage.Config')
+    def test_upload_text_no_client(self, mock_config, mock_get_client):
+        """Test text upload when client is None"""
+        from app.storage import upload_text
+        
+        mock_config.LOCAL_MODE = False
+        mock_get_client.return_value = None  # No client available
+        
+        result = upload_text('test_container', 'test content', 'test.txt')
+        
+        # Should return False when no client available
+        self.assertFalse(result)
+
+    @patch('app.storage.Config')
+    def test_download_text_local_read_exception(self, mock_config):
+        """Test download text with local read exception"""
+        from app.storage import download_text
+        
+        mock_config.LOCAL_MODE = True
+        mock_config.LOCAL_DATA_DIR = '/test'
+        
+        # Mock open to raise an exception
+        with patch('builtins.open', side_effect=OSError("Permission denied")):
+            result = download_text('test_container', 'test.txt')
+            
+            # Should return None when local read fails
+            self.assertIsNone(result)
+
+    @patch('app.storage._get_blob_service_client')
+    @patch('app.storage.Config')
+    def test_download_text_no_client(self, mock_config, mock_get_client):
+        """Test download text when client is None"""
+        from app.storage import download_text
+        
+        mock_config.LOCAL_MODE = False
+        mock_get_client.return_value = None  # No client available
+        
+        result = download_text('test_container', 'test.txt')
+        
+        # Should return None when no client available
+        self.assertIsNone(result)
+
+    @patch('app.storage._get_blob_service_client')
+    @patch('app.storage.Config')
+    def test_upload_text_azure_exception(self, mock_config, mock_get_client):
+        """Test text upload with Azure exception"""
+        from app.storage import upload_text
+        
+        mock_config.LOCAL_MODE = False
+        mock_client = Mock()
+        mock_blob_client = Mock()
+        mock_blob_client.upload_blob.side_effect = Exception("Upload error")
+        mock_client.get_blob_client.return_value = mock_blob_client
+        mock_get_client.return_value = mock_client
+        
+        result = upload_text('test_container', 'test content', 'test.txt')
+        
+        # Should return False when upload fails
+        self.assertFalse(result)
+
+    @patch('app.storage._get_blob_service_client')  
+    @patch('app.storage.Config')
+    def test_download_text_azure_exception(self, mock_config, mock_get_client):
+        """Test download text with Azure exception"""
+        from app.storage import download_text
+        
+        mock_config.LOCAL_MODE = False
+        mock_client = Mock()
+        mock_blob_client = Mock()
+        mock_blob_client.exists.return_value = True
+        mock_blob_client.download_blob.side_effect = Exception("Download error")
+        mock_client.get_blob_client.return_value = mock_blob_client
+        mock_get_client.return_value = mock_client
+        
+        result = download_text('test_container', 'test.txt')
+        
+        # Should return None when download fails
+        self.assertIsNone(result)
+
+    @patch('app.storage.Config')
+    def test_download_text_local_file_exception(self, mock_config):
+        """Test download text with local file read exception"""
+        from app.storage import download_text
+        
+        mock_config.LOCAL_MODE = True
+        mock_config.LOCAL_DATA_DIR = '/test'
+        
+        # Mock open to raise an exception when reading
+        with patch('builtins.open', side_effect=OSError("File read error")):
+            result = download_text('test_container', 'test.txt')
+            
+        # Should return None when file read fails
+        self.assertIsNone(result)
+
+    @patch('app.storage.Config')
+    def test_initialize_local_storage_dirs_not_local_mode(self, mock_config):
+        """Test initialize local storage when not in local mode"""
+        from app.storage import initialize_local_storage_dirs
+        
+        mock_config.LOCAL_MODE = False
+        
+        # Should skip initialization and not raise any error
+        initialize_local_storage_dirs()
+        
+        # No assertions needed - just ensuring no exceptions are raised
+
+    @patch('app.storage._get_blob_service_client')
+    @patch('app.storage.Config')
+    def test_download_text_resource_not_found(self, mock_config, mock_get_client):
+        """Test download text with ResourceNotFoundError"""
+        from app.storage import download_text
+        from azure.core.exceptions import ResourceNotFoundError
+        
+        mock_config.LOCAL_MODE = False
+        mock_client = Mock()
+        mock_blob_client = Mock()
+        mock_blob_client.exists.return_value = True
+        mock_blob_client.download_blob.side_effect = ResourceNotFoundError("Blob not found")
+        mock_client.get_blob_client.return_value = mock_blob_client
+        mock_get_client.return_value = mock_client
+        
+        result = download_text('test_container', 'test.txt')
+        
+        # Should return None when blob not found
+        self.assertIsNone(result)
+
     @patch('app.storage._get_blob_service_client')
     @patch('app.storage.Config')
     def test_upload_file_from_bytes_azure_no_client(self, mock_config, mock_get_client):
