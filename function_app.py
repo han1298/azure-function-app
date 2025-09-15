@@ -1,252 +1,251 @@
-import sys
-import os
-import json
-import urllib.parse
-import requests
-import azure.functions as func
 import logging
-import time
-import gc
-from datetime import datetime, timezone
-from azure.search.documents import SearchClient
-from azure.core.credentials import AzureKeyCredential
-import re
-
-# Load local.settings.json if running locally - DO THIS FIRST
-settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
-if os.path.exists(settings_path):
-    with open(settings_path, 'r') as f:
-        try:
-            settings = json.load(f)
-            for key, value in settings.get('Values', {}).items():
-                if key not in os.environ:
-                    os.environ[key] = str(value)
-            logging.info("Explicitly loaded environment variables from local.settings.json.")
-        except json.JSONDecodeError as e:
-            logging.warning(f"Failed to parse local.settings.json: {e}")
-        except Exception as e:
-            logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
-
-# Ensure local app/ folder is in sys.path - DO THIS BEFORE ANY LOCAL IMPORTS
-current_dir = os.path.dirname(os.path.abspath(__file__))
-app_dir = os.path.join(current_dir, 'app')
-if app_dir not in sys.path:
-    sys.path.insert(0, app_dir)
-
-# Now import other dependencies
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from azure.core.exceptions import HttpResponseError, ServiceRequestError, ServiceResponseError
-
-# Internal imports (these should work now that app_dir is in sys.path)
-from app.config import Config
-from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
-from app.document_intelligence import analyze_pdf_and_extract
-from app.restructuring import restructure_document_to_desired_format
-from app.embedding import generate_embeddings_for_restructured_document
-from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
-from app.storage import initialize_local_storage_dirs, delete_file, upload_file_from_bytes, upload_text
-from app.clients import azure_clients
-from app.sharepoint_sync_logs import log_sync_operation, create_sync_log_table
-from app.validation import validate_indexing
-from app.indexing import create_or_update_search_index, upload_embedded_document_to_search
-
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
-
-# Memory management utilities (without psutil)
-def log_memory_usage(step_name: str):
-    """Log current memory usage (simplified without psutil)"""
-    try:
-        # Simple memory logging without external dependencies
-        logger.info(f"Processing step: {step_name}")
-    except Exception as e:
-        logger.debug(f"Could not log memory usage for {step_name}: {e}")
-
-def cleanup_memory():
-    """Force garbage collection"""
-    gc.collect()
-    logger.debug("Garbage collection performed")
-
-def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
-    """
-    Deletes all documents from Azure AI Search index that match the given sp_id.
-    Returns True on success, False on failure.
-    """
-    try:
-        search_client = SearchClient(
-            endpoint=Config.SEARCH_ENDPOINT,
-            index_name=Config.SEARCH_INDEX_NAME,
-            credential=AzureKeyCredential(Config.SEARCH_KEY)
-        )
-        
-        # Get ALL documents with this sp_id (handle pagination)
-        documents_to_delete = []
-        search_results = search_client.search(
-            search_text="", 
-            filter=f"sp_id eq '{sp_id_to_delete}'", 
-            select="id",
-            include_total_count=True
-        )
-        
-        # Iterate through all pages
-        for result in search_results:
-            documents_to_delete.append({"@search.action": "delete", "id": result["id"]})
-        
-        if not documents_to_delete:
-            logger.info(f"No documents found with sp_id '{sp_id_to_delete}' to delete.")
-            return True
-        
-        # Delete in batches (Azure Search has limits on batch size)
-        batch_size = 1000  # Azure's maximum
-        success_count = 0
-        
-        for i in range(0, len(documents_to_delete), batch_size):
-            batch = documents_to_delete[i:i + batch_size]
-            delete_result = search_client.upload_documents(documents=batch)
-            
-            # Count successful deletions
-            batch_success = sum(1 for r in delete_result if r.succeeded)
-            success_count += batch_success
-            
-            # Log failures
-            for result in delete_result:
-                if not result.succeeded:
-                    logger.error(f"Failed to delete document '{result.key}': {result.error_message}")
-        
-        logger.info(f"Deleted {success_count}/{len(documents_to_delete)} documents for sp_id '{sp_id_to_delete}'.")
-        
-        # Verify deletion by checking if any documents remain
-        time.sleep(2)  # Brief pause for index to update
-        remaining_results = list(search_client.search(
-            search_text="", 
-            filter=f"sp_id eq '{sp_id_to_delete}'", 
-            select="id",
-            top=1
-        ))
-        
-        if remaining_results:
-            logger.warning(f"Still found {len(remaining_results)} documents after deletion for sp_id '{sp_id_to_delete}'.")
-            return False
-        
-        return success_count > 0
-        
-    except Exception as e:
-        logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
-        return False
-        
-def delete_stale_documents_for_updated_file(new_sp_id: str, id_mapping: dict) -> None:
-    """
-    Finds and deletes documents associated with old sp_ids for a file that was updated.
-    This is necessary when a file is re-uploaded, and gets a new sp_id.
-    """
-    try:
-        new_file_name = id_mapping[new_sp_id]['name']
-        logger.info(f"Checking for stale documents for updated file '{new_file_name}' (new sp_id: {new_sp_id}).")
-        
-        stale_sp_ids = []
-        for old_sp_id, old_file_info in id_mapping.items():
-            if old_sp_id != new_sp_id and old_file_info['name'] == new_file_name:
-                stale_sp_ids.append(old_sp_id)
-        
-        if stale_sp_ids:
-            logger.warning(f"Found stale sp_ids for '{new_file_name}': {stale_sp_ids}. Deleting associated documents.")
-            for sp_id in stale_sp_ids:
-                if delete_documents_from_search_by_sp_id(sp_id):
-                    logger.info(f"Successfully deleted stale documents for sp_id '{sp_id}'.")
-                    # Remove the old entry from the mapping as well
-                    id_mapping.pop(sp_id, None)
-                else:
-                    logger.error(f"Failed to delete stale documents for sp_id '{sp_id}'.")
-        else:
-            logger.info(f"No stale documents found for '{new_file_name}'.")
-
-    except Exception as e:
-        logger.error(f"An error occurred while deleting stale documents: {e}", exc_info=True)
-
-
-def cleanup_orphaned_search_documents():
-    """
-    Clean up any documents in search index that don't have corresponding entries in id_mapping
-    """
-    try:
-        id_mapping = load_mapping() or {}
-        valid_sp_ids = set(id_mapping.keys())
-        
-        search_client = SearchClient(
-            endpoint=Config.SEARCH_ENDPOINT,
-            index_name=Config.SEARCH_INDEX_NAME,
-            credential=AzureKeyCredential(Config.SEARCH_KEY)
-        )
-        
-        # Get all documents in index
-        all_documents = []
-        search_results = search_client.search(
-            search_text="*",
-            select="id, sp_id",
-            include_total_count=True
-        )
-        
-        for result in search_results:
-            sp_id = result.get('sp_id')
-            if sp_id and sp_id not in valid_sp_ids:
-                all_documents.append({"@search.action": "delete", "id": result["id"]})
-        
-        if not all_documents:
-            logger.info("No orphaned documents found in search index.")
-            return True
-        
-        # Delete orphaned documents in batches
-        batch_size = 1000
-        success_count = 0
-        
-        for i in range(0, len(all_documents), batch_size):
-            batch = all_documents[i:i + batch_size]
-            delete_result = search_client.upload_documents(documents=batch)
-            
-            batch_success = sum(1 for r in delete_result if r.succeeded)
-            success_count += batch_success
-            
-            for result in delete_result:
-                if not result.succeeded:
-                    logger.error(f"Failed to delete orphaned document '{result.key}': {result.error_message}")
-        
-        logger.info(f"Deleted {success_count}/{len(all_documents)} orphaned documents from search index.")
-        return success_count > 0
-        
-    except Exception as e:
-        logger.error(f"Failed to clean up orphaned search documents: {e}", exc_info=True)
-        return False
-
-def _get_user_friendly_validation_message(validation_results):
-    """Convert technical validation results into user-friendly messages"""
-    status = validation_results.get("overall_status", "Unknown")
-    
-    messages = {
-        "Success": "✅ All documents are properly indexed and searchable",
-        "Success (No Documents Processed/Expected)": "✅ No changes needed - everything is up to date",
-        "Partial Success (Missing Indexed Docs)": "⚠️ Some content may not be searchable yet",
-        "Partial Success (Excess Indexed Docs)": "⚠️ Search index has more content than expected",
-        "Failed": "❌ System encountered an error - technical team notified",
-        "Skipped": "⏭️ Validation was not performed due to configuration"
-    }
-    
-    return messages.get(status, f"System status: {status}")
-
-def _get_overall_status(processed_count, failed_count, validation_status):
-    """Determine overall status for non-technical users"""
-    if failed_count > 0:
-        return "⚠️ Partial Success - Some files had issues"
-    elif processed_count == 0:
-        return "✅ No Changes - Everything is up to date"
-    elif validation_status == "Success":
-        return "✅ Complete Success - All files processed perfectly"
-    else:
-        return "⚠️ Completed with Warnings"
+import azure.functions as func
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 @app.route(route="delta_sync", auth_level=func.AuthLevel.FUNCTION, methods=["GET", "POST"])
 def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
+    # Import all dependencies inside the function
+    import sys
+    import os
+    import json
+    import urllib.parse
+    import requests
+    import time
+    import gc
+    from datetime import datetime, timezone
+    from azure.search.documents import SearchClient
+    from azure.core.credentials import AzureKeyCredential
+    import re
+    from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+    from azure.core.exceptions import HttpResponseError, ServiceRequestError, ServiceResponseError
+
+    # Load local.settings.json if running locally - DO THIS FIRST
+    settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'local.settings.json')
+    if os.path.exists(settings_path):
+        with open(settings_path, 'r') as f:
+            try:
+                settings = json.load(f)
+                for key, value in settings.get('Values', {}).items():
+                    if key not in os.environ:
+                        os.environ[key] = str(value)
+                logging.info("Explicitly loaded environment variables from local.settings.json.")
+            except json.JSONDecodeError as e:
+                logging.warning(f"Failed to parse local.settings.json: {e}")
+            except Exception as e:
+                logging.error(f"Error loading local.settings.json: {e}", exc_info=True)
+
+    # Ensure local app/ folder is in sys.path - DO THIS BEFORE ANY LOCAL IMPORTS
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    app_dir = os.path.join(current_dir, 'app')
+    if app_dir not in sys.path:
+        sys.path.insert(0, app_dir)
+
+    # Internal imports (these should work now that app_dir is in sys.path)
+    from app.config import Config
+    from app.graph import get_graph_token, get_sharepoint_site_id, get_delta_changes_for_folder, download_item_as_pdf_bytes
+    from app.document_intelligence import analyze_pdf_and_extract
+    from app.restructuring import restructure_document_to_desired_format
+    from app.embedding import generate_embeddings_for_restructured_document
+    from app.state_management import load_mapping, save_mapping, load_delta_link, save_delta_link
+    from app.storage import initialize_local_storage_dirs, delete_file, upload_file_from_bytes, upload_text
+    from app.clients import azure_clients
+    from app.sharepoint_sync_logs import log_sync_operation, create_sync_log_table
+    from app.validation import validate_indexing
+    from app.indexing import create_or_update_search_index, upload_embedded_document_to_search
+
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    logger = logging.getLogger(__name__)
+
+    # Memory management utilities (without psutil)
+    def log_memory_usage(step_name: str):
+        """Log current memory usage (simplified without psutil)"""
+        try:
+            # Simple memory logging without external dependencies
+            logger.info(f"Processing step: {step_name}")
+        except Exception as e:
+            logger.debug(f"Could not log memory usage for {step_name}: {e}")
+
+    def cleanup_memory():
+        """Force garbage collection"""
+        gc.collect()
+        logger.debug("Garbage collection performed")
+
+    def delete_documents_from_search_by_sp_id(sp_id_to_delete: str) -> bool:
+        """
+        Deletes all documents from Azure AI Search index that match the given sp_id.
+        Returns True on success, False on failure.
+        """
+        try:
+            search_client = SearchClient(
+                endpoint=Config.SEARCH_ENDPOINT,
+                index_name=Config.SEARCH_INDEX_NAME,
+                credential=AzureKeyCredential(Config.SEARCH_KEY)
+            )
+            
+            # Get ALL documents with this sp_id (handle pagination)
+            documents_to_delete = []
+            search_results = search_client.search(
+                search_text="", 
+                filter=f"sp_id eq '{sp_id_to_delete}'", 
+                select="id",
+                include_total_count=True
+            )
+            
+            # Iterate through all pages
+            for result in search_results:
+                documents_to_delete.append({"@search.action": "delete", "id": result["id"]})
+            
+            if not documents_to_delete:
+                logger.info(f"No documents found with sp_id '{sp_id_to_delete}' to delete.")
+                return True
+            
+            # Delete in batches (Azure Search has limits on batch size)
+            batch_size = 1000  # Azure's maximum
+            success_count = 0
+            
+            for i in range(0, len(documents_to_delete), batch_size):
+                batch = documents_to_delete[i:i + batch_size]
+                delete_result = search_client.upload_documents(documents=batch)
+                
+                # Count successful deletions
+                batch_success = sum(1 for r in delete_result if r.succeeded)
+                success_count += batch_success
+                
+                # Log failures
+                for result in delete_result:
+                    if not result.succeeded:
+                        logger.error(f"Failed to delete document '{result.key}': {result.error_message}")
+            
+            logger.info(f"Deleted {success_count}/{len(documents_to_delete)} documents for sp_id '{sp_id_to_delete}'.")
+            
+            # Verify deletion by checking if any documents remain
+            time.sleep(2)  # Brief pause for index to update
+            remaining_results = list(search_client.search(
+                search_text="", 
+                filter=f"sp_id eq '{sp_id_to_delete}'", 
+                select="id",
+                top=1
+            ))
+            
+            if remaining_results:
+                logger.warning(f"Still found {len(remaining_results)} documents after deletion for sp_id '{sp_id_to_delete}'.")
+                return False
+            
+            return success_count > 0
+            
+        except Exception as e:
+            logger.error(f"Failed to delete documents from search index for sp_id '{sp_id_to_delete}': {e}", exc_info=True)
+            return False
+            
+    def delete_stale_documents_for_updated_file(new_sp_id: str, id_mapping: dict) -> None:
+        """
+        Finds and deletes documents associated with old sp_ids for a file that was updated.
+        This is necessary when a file is re-uploaded, and gets a new sp_id.
+        """
+        try:
+            new_file_name = id_mapping[new_sp_id]['name']
+            logger.info(f"Checking for stale documents for updated file '{new_file_name}' (new sp_id: {new_sp_id}).")
+            
+            stale_sp_ids = []
+            for old_sp_id, old_file_info in id_mapping.items():
+                if old_sp_id != new_sp_id and old_file_info['name'] == new_file_name:
+                    stale_sp_ids.append(old_sp_id)
+            
+            if stale_sp_ids:
+                logger.warning(f"Found stale sp_ids for '{new_file_name}': {stale_sp_ids}. Deleting associated documents.")
+                for sp_id in stale_sp_ids:
+                    if delete_documents_from_search_by_sp_id(sp_id):
+                        logger.info(f"Successfully deleted stale documents for sp_id '{sp_id}'.")
+                        # Remove the old entry from the mapping as well
+                        id_mapping.pop(sp_id, None)
+                    else:
+                        logger.error(f"Failed to delete stale documents for sp_id '{sp_id}'.")
+            else:
+                logger.info(f"No stale documents found for '{new_file_name}'.")
+
+        except Exception as e:
+            logger.error(f"An error occurred while deleting stale documents: {e}", exc_info=True)
+
+
+    def cleanup_orphaned_search_documents():
+        """
+        Clean up any documents in search index that don't have corresponding entries in id_mapping
+        """
+        try:
+            id_mapping = load_mapping() or {}
+            valid_sp_ids = set(id_mapping.keys())
+            
+            search_client = SearchClient(
+                endpoint=Config.SEARCH_ENDPOINT,
+                index_name=Config.SEARCH_INDEX_NAME,
+                credential=AzureKeyCredential(Config.SEARCH_KEY)
+            )
+            
+            # Get all documents in index
+            all_documents = []
+            search_results = search_client.search(
+                search_text="*",
+                select="id, sp_id",
+                include_total_count=True
+            )
+            
+            for result in search_results:
+                sp_id = result.get('sp_id')
+                if sp_id and sp_id not in valid_sp_ids:
+                    all_documents.append({"@search.action": "delete", "id": result["id"]})
+            
+            if not all_documents:
+                logger.info("No orphaned documents found in search index.")
+                return True
+            
+            # Delete orphaned documents in batches
+            batch_size = 1000
+            success_count = 0
+            
+            for i in range(0, len(all_documents), batch_size):
+                batch = all_documents[i:i + batch_size]
+                delete_result = search_client.upload_documents(documents=batch)
+                
+                batch_success = sum(1 for r in delete_result if r.succeeded)
+                success_count += batch_success
+                
+                for result in delete_result:
+                    if not result.succeeded:
+                        logger.error(f"Failed to delete orphaned document '{result.key}': {result.error_message}")
+            
+            logger.info(f"Deleted {success_count}/{len(all_documents)} orphaned documents from search index.")
+            return success_count > 0
+            
+        except Exception as e:
+            logger.error(f"Failed to clean up orphaned search documents: {e}", exc_info=True)
+            return False
+
+    def _get_user_friendly_validation_message(validation_results):
+        """Convert technical validation results into user-friendly messages"""
+        status = validation_results.get("overall_status", "Unknown")
+        
+        messages = {
+            "Success": "✅ All documents are properly indexed and searchable",
+            "Success (No Documents Processed/Expected)": "✅ No changes needed - everything is up to date",
+            "Partial Success (Missing Indexed Docs)": "⚠️ Some content may not be searchable yet",
+            "Partial Success (Excess Indexed Docs)": "⚠️ Search index has more content than expected",
+            "Failed": "❌ System encountered an error - technical team notified",
+            "Skipped": "⏭️ Validation was not performed due to configuration"
+        }
+        
+        return messages.get(status, f"System status: {status}")
+
+    def _get_overall_status(processed_count, failed_count, validation_status):
+        """Determine overall status for non-technical users"""
+        if failed_count > 0:
+            return "⚠️ Partial Success - Some files had issues"
+        elif processed_count == 0:
+            return "✅ No Changes - Everything is up to date"
+        elif validation_status == "Success":
+            return "✅ Complete Success - All files processed perfectly"
+        else:
+            return "⚠️ Completed with Warnings"
     logger.info("Delta sync function triggered.")
     log_memory_usage("start_of_function")
 
