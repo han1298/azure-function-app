@@ -66,3 +66,9 @@ pytest
 pytest-cov
 coverage
 cryptography==43.0.3
+azure-ai-vision-imageanalysis==1.0.0b2
+msal==1.28.0
+azure-core==1.30.2
+pytest==8.2.2
+pytest-cov==5.0.0
+coverage==7.5.3
