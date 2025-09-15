@@ -65,3 +65,4 @@ psycopg2-binary==2.9.9
 pytest
 pytest-cov
 coverage
+cryptography==43.0.3
