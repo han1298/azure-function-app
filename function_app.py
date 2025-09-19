@@ -558,6 +558,7 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                 if is_new_file:
                     file_info["status"] = "new"
                     newly_processed_files.append(file_info)
+                    processed_successfully_count += 1  # Only count new files
                 else:
                     # Check if file was actually updated (timestamp or section count changed)
                     previous_info = id_mapping[sp_id]
@@ -568,12 +569,13 @@ def delta_sync(req: func.HttpRequest) -> func.HttpResponse:
                         len(sections_to_upload) != previous_sections):
                         file_info["status"] = "updated"
                         updated_files.append(file_info)
+                        processed_successfully_count += 1  # Only count updated files
                     else:
                         file_info["status"] = "unchanged"
                         logger.info(f"File '{name}' was processed but no actual changes detected.")
+                        # Don't increment processed_successfully_count for unchanged files
                 
                 id_mapping[sp_id] = file_info
-                processed_successfully_count += 1
                 log_sync_operation(sp_id, True, 200, f"Successfully processed and indexed: {name}")
             else:
                 logger.error(f"Failed to upload documents for '{name}'.")
