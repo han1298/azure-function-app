@@ -58,3 +58,7 @@ __a
         __blobstorage__/
         function
 __azurite_db_blob__.json
+__pycache__/
+local.settings.json
+.env
+.vscode/
